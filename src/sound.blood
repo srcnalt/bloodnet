@@ -1,0 +1,140 @@
+/// Turns recordings into numbers a net can learn from.
+namespace bloodnet
+
+/// A recording: samples from -1 to 1, and how many of them make a second.
+pub struct Sound { samples: Vec<f32>, rate: u64 }
+
+/// Not a WAV file this can read. It reads the plain kind: 16 bits, not compressed.
+@derive(Copy, Eq, Show)
+pub struct BadSound {}
+
+/// Reads a WAV file. Several channels are mixed into one.
+pub fn Sound.from_wav(file: [u8]) -> Sound fails { BadSound } {
+    if file.len() < 12 || file[0..4] != b"RIFF" || file[8..12] != b"WAVE" { fail BadSound {} }
+    let channels: u64 = 0
+    let rate: u64 = 0
+    let at: u64 = 12
+    while at + 8 <= file.len() {
+        let long = little(file, at + 4, 4)
+        let body = at + 8
+        if file[at..at + 4] == b"fmt " {
+            if body + 16 > file.len() || little(file, body, 2) != 1 || little(file, body + 14, 2) != 16 { fail BadSound {} }
+            channels = little(file, body + 2, 2)
+            rate = little(file, body + 4, 4)
+        } else if file[at..at + 4] == b"data" {
+            if channels == 0 || rate == 0 { fail BadSound {} }
+            let samples: Vec<f32> = []
+            let end = std.num.min(body + long, file.len())
+            let i = body
+            while i + channels * 2 <= end {
+                let sum: f32 = 0.0
+                for c in 0..channels {
+                    let v = little(file, i + c * 2, 2).to_f32()
+                    sum += if v >= 32768.0 { v - 65536.0 } else { v }
+                }
+                samples.push(sum / (channels.to_f32() * 32768.0))
+                i += channels * 2
+            }
+            return Sound { samples: move samples, rate }
+        }
+        at = body + long + long % 2
+    }
+    fail BadSound {}
+}
+
+/// `n` bytes as one number, smallest byte first.
+priv fn little(file: [u8], at: u64, n: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..n { out += file[at + i].to_u64() << (i * 8) }
+    out
+}
+
+/// A picture of the sound: `frames` moments high and `bands` pitches wide, low to high, spaced the way ears hear.
+/// Feed it to a `Model.new(frames, bands, 1, seed)`. Each moment is 16 thousandths of a second. Longer sounds are
+/// cut off and shorter ones end in silence. Pitches above 8,000 Hz are left out, so files with 16,000 samples a second
+/// or more all look the same.
+pub fn Sound.picture(sound: Sound, frames: u64, bands: u64) -> Vec<f32> requires frames > 0 && bands > 0 {
+    let hop = std.num.max(sound.rate * 16 / 1000, 1)
+    let size: u64 = 1
+    while size < hop * 2 { size *= 2 }
+    // Band `b` rises from edge `b` to edge `b + 1` and falls to edge `b + 2`.
+    let top = mel(std.num.min(sound.rate.to_f64() / 2.0, 8000.0))
+    let edges: Vec<f64> = []
+    for b in 0..bands + 2 { edges.push(700.0 * (std.f64.exp(top * b.to_f64() / (bands + 1).to_f64() / 1127.0) - 1.0) * size.to_f64() / sound.rate.to_f64()) }
+    let out: Vec<f32> = []
+    let total: f64 = 0.0
+    for f in 0..frames {
+        let re: Vec<f64> = []
+        let im = Vec.filled<f64>(size, 0.0)
+        for i in 0..size {
+            let s = f * hop + i
+            let fade = 0.5 - 0.5 * std.f64.cos(6.28318530717959 * i.to_f64() / size.to_f64())
+            re.push(if s < sound.samples.len() { sound.samples[s].to_f64() * fade } else { 0.0 })
+        }
+        waves(mut re, mut im)
+        for b in 0..bands {
+            let sum: f64 = 0.0
+            for k in 0..size / 2 + 1 {
+                let x = k.to_f64()
+                let up = (x - edges[b]) / (edges[b + 1] - edges[b])
+                let down = (edges[b + 2] - x) / (edges[b + 2] - edges[b + 1])
+                let part = std.num.min(up, down)
+                if part > 0.0 { sum += part * (re[k] * re[k] + im[k] * im[k]) }
+            }
+            let loud = std.f64.ln(sum + 0.000001)
+            total += loud
+            out.push(loud.to_f32())
+        }
+    }
+    // Loud and quiet speakers should look the same: average 0, spread 1.
+    let mean = (total / out.len().to_f64()).to_f32()
+    let wide: f32 = 0.0
+    for v in out { wide += (v - mean) * (v - mean) }
+    let shrink = 1.0 / std.f32.sqrt(wide / out.len().to_f32() + 0.000001)
+    for i in 0..out.len() { out[i] = (out[i] - mean) * shrink }
+    out
+}
+
+/// Hertz on the mel scale, where equal steps sound equally far apart.
+priv fn mel(hertz: f64) -> f64 { 1127.0 * std.f64.ln(1.0 + hertz / 700.0) }
+
+/// Splits a signal into the waves it's made of (a fast Fourier transform). The length must be a power of two.
+priv fn waves(mut re: [f64], mut im: [f64]) {
+    let n = re.len()
+    let j: u64 = 0
+    for i in 1..n {
+        let bit = n / 2
+        while bit > 0 && j >= bit {
+            j -= bit
+            bit /= 2
+        }
+        j += bit
+        if i < j {
+            let (a, b) = (re[i], im[i])
+            re[i] = re[j]
+            im[i] = im[j]
+            re[j] = a
+            im[j] = b
+        }
+    }
+    let long: u64 = 2
+    while long <= n {
+        let half = long / 2
+        for k in 0..half {
+            let angle = -6.28318530717959 * k.to_f64() / long.to_f64()
+            let c = std.f64.cos(angle)
+            let s = std.f64.sin(angle)
+            let i = k
+            while i < n {
+                let a = re[i + half] * c - im[i + half] * s
+                let b = re[i + half] * s + im[i + half] * c
+                re[i + half] = re[i] - a
+                im[i + half] = im[i] - b
+                re[i] += a
+                im[i] += b
+                i += long
+            }
+        }
+        long *= 2
+    }
+}

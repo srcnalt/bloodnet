@@ -1,0 +1,281 @@
+/// Training with `batch_norm`, on the processor. It evens out numbers over all examples of a batch, so nobody can work
+/// through an example alone: every example goes up to the next `batch_norm`, they compare, and then all go on.
+namespace bloodnet
+
+/// Evens out each channel over all examples of a batch, then gives it a learned gain and bias. It also remembers what is
+/// usual for each channel, for when the model gets a single example. Photo models learn faster with it than with `norm`,
+/// and get more right, as long as `batch` is 16 or more. Goes after `conv`.
+pub fn Model.batch_norm(mut model: Model) {
+    let p = next_part(model, .Batch)
+    model.parts.push(p)
+    for start in [1.0f32, 0.0, 0.0, 1.0] { for _ in 0..p.deep { model.weights.push(start) } }
+}
+
+/// How much one batch changes what `batch_norm` finds usual.
+priv const FRESH: f32 = 0.1
+
+/// A core, the examples it works on, and what it found in them.
+priv struct Crew { desks: Vec<Bench>, seen: Vec<f32>, back: Vec<f32>, slope: Vec<f32>, busy: u64, first: Vec<f64>, second: Vec<f64> }
+
+priv fn crew_for(model: Model, many: u64) -> Crew {
+    let tools = bench_for(model, true)
+    let crew = Crew { desks: [], seen: std.mem.take(mut tools.seen), back: std.mem.take(mut tools.back), slope: std.mem.take(mut tools.slope), busy: 0, first: [], second: [] }
+    for _ in 0..many {
+        let desk = Bench { input: zeros(model.high * model.wide * model.deep), outs: [], errors: [], seen: [], back: [], slope: [], loss: 0.0, minds: [], turns: [] }
+        for p in model.parts {
+            desk.outs.push(zeros(out_len(p)))
+            desk.errors.push(zeros(out_len(p)))
+        }
+        crew.desks.push(move desk)
+    }
+    crew
+}
+
+/// Hands the crew's tools to the example it works on now, and takes them back.
+priv fn lend(mut crew: Crew, d: u64) {
+    std.mem.swap(mut crew.seen, mut crew.desks[d].seen)
+    std.mem.swap(mut crew.back, mut crew.desks[d].back)
+    std.mem.swap(mut crew.slope, mut crew.desks[d].slope)
+}
+
+priv fn run_parts(model: Model, mut desk: Bench, luck: u64, from: u64, to: u64) {
+    let input = std.mem.take(mut desk.input)
+    run_some(model, input, mut desk, luck, from, to)
+    desk.input = move input
+}
+
+priv fn blame_parts(model: Model, mut desk: Bench, luck: u64, from: u64, to: u64) {
+    let input = std.mem.take(mut desk.input)
+    blame_some(model, input, mut desk, luck, from, to)
+    desk.input = move input
+}
+
+/// What came into layer `l`.
+priv fn into(bench: Bench, l: u64) -> [f32] { if l == 0 { bench.input.view_of() } else { bench.outs[l - 1].view_of() } }
+
+/// Adds up `first` or `second` of all crews.
+priv fn total(crews: [Crew], second: bool) -> Vec<f64> {
+    let sum: Vec<f64> = []
+    for c in 0..crews.len() {
+        let part = if second { crews[c].second.view_of() } else { crews[c].first.view_of() }
+        for d in 0..part.len() { if c == 0 { sum.push(part[d]) } else { sum[d] += part[d] } }
+    }
+    sum
+}
+
+priv fn nothing(many: u64) -> Vec<f64> {
+    let v: Vec<f64> = []
+    for _ in 0..many { v.push(0.0) }
+    v
+}
+
+/// What `batch_norm` found in one batch: the average of each channel, and what to multiply by to get a spread of 1.
+priv struct Usual { mean: Vec<f32>, wide: Vec<f32>, shrink: Vec<f32> }
+
+/// Works a whole batch, already on the desks, through the model and back. `labels` or `wanted` has the answers in the same
+/// order. `luck` belongs to the first example, and each crew takes `each`. The slope ends up in the crews. Returns what each `batch_norm` found, in order.
+priv fn work_together(model: Model, mut crews: Vec<Crew>, many: u64, how: Course, labels: [u64], wanted: [f32], luck: u64, each: u64) -> Vec<Usual> needs { std.tasks.Tasks } {
+    let ends = model.parts.len()
+    let n = model.outputs()
+    let stops: Vec<u64> = []
+    for l in 0..ends { if model.parts[l].kind == .Batch { stops.push(l) } }
+    let found: Vec<Usual> = []
+    std.tasks.par_for_chunks_mut(mut crews, 1, { c, mut chunk =>
+        for d in 0..chunk[0].busy {
+            lend(mut chunk[0], d)
+            run_parts(model, mut chunk[0].desks[d], luck + (c * each + d) * CHANCES, 0, if stops.len() > 0 { stops[0] } else { ends })
+            lend(mut chunk[0], d)
+        }
+    })
+    for i in 0..stops.len() {
+        let l = stops[i]
+        let p = model.parts[l]
+        let deep = p.deep
+        let n = (many * p.high * p.wide).to_f64()
+        std.tasks.par_for_chunks_mut(mut crews, 1, { _, mut chunk =>
+            let sum = nothing(deep)
+            for d in 0..chunk[0].busy {
+                let x = into(chunk[0].desks[d], l)
+                for k in 0..x.len() { sum[k % deep] += x[k].to_f64() }
+            }
+            chunk[0].first = move sum
+        })
+        let usual = Usual { mean: [], wide: [], shrink: [] }
+        for v in total(crews, false) { usual.mean.push((v / n).to_f32()) }
+        std.tasks.par_for_chunks_mut(mut crews, 1, { _, mut chunk =>
+            let sum = nothing(deep)
+            for d in 0..chunk[0].busy {
+                let x = into(chunk[0].desks[d], l)
+                for k in 0..x.len() {
+                    let off = x[k] - usual.mean[k % deep]
+                    sum[k % deep] += (off * off).to_f64()
+                }
+            }
+            chunk[0].first = move sum
+        })
+        for v in total(crews, false) {
+            usual.wide.push((v / n).to_f32())
+            usual.shrink.push((1.0 / std.f64.sqrt(v / n + 0.00001)).to_f32())
+        }
+        std.tasks.par_for_chunks_mut(mut crews, 1, { c, mut chunk =>
+            for d in 0..chunk[0].busy {
+                lend(mut chunk[0], d)
+                let out = std.mem.take(mut chunk[0].desks[d].outs[l])
+                even_out(into(chunk[0].desks[d], l), mut out, usual.mean, usual.shrink, model.weights[p.at..p.at + 2 * deep])
+                chunk[0].desks[d].outs[l] = move out
+                run_parts(model, mut chunk[0].desks[d], luck + (c * each + d) * CHANCES, l + 1, if i + 1 < stops.len() { stops[i + 1] } else { ends })
+                lend(mut chunk[0], d)
+            }
+        })
+        found.push(move usual)
+    }
+    std.tasks.par_for_chunks_mut(mut crews, 1, { c, mut chunk =>
+        for d in 0..chunk[0].busy {
+            lend(mut chunk[0], d)
+            let s = c * each + d
+            if labels.len() > 0 { judge(mut chunk[0].desks[d], labels[s], labels[(s + 1) % many], patch_of(model, how, luck + s * CHANCES).own, how.smooth) } else { measure(mut chunk[0].desks[d], wanted[s * n..(s + 1) * n]) }
+            blame_parts(model, mut chunk[0].desks[d], luck + (c * each + d) * CHANCES, if stops.len() > 0 { stops[stops.len() - 1] + 1 } else { 0 }, ends)
+            lend(mut chunk[0], d)
+        }
+    })
+    let i = stops.len()
+    while i > 0 {
+        i -= 1
+        let l = stops[i]
+        let p = model.parts[l]
+        let deep = p.deep
+        let n = (many * p.high * p.wide).to_f64()
+        let usual = found[i]
+        std.tasks.par_for_chunks_mut(mut crews, 1, { _, mut chunk =>
+            let sum = nothing(deep)
+            let along = nothing(deep)
+            for d in 0..chunk[0].busy {
+                let x = into(chunk[0].desks[d], l)
+                let error = chunk[0].desks[d].errors[l].view_of()
+                for k in 0..x.len() {
+                    let ch = k % deep
+                    sum[ch] += error[k].to_f64()
+                    along[ch] += (error[k] * (x[k] - usual.mean[ch]) * usual.shrink[ch]).to_f64()
+                }
+            }
+            for ch in 0..deep {
+                chunk[0].slope[p.at + ch] += along[ch].to_f32()
+                chunk[0].slope[p.at + deep + ch] += sum[ch].to_f32()
+            }
+            chunk[0].first = move sum
+            chunk[0].second = move along
+        })
+        if l == 0 { continue }
+        let sum = total(crews, false)
+        let along = total(crews, true)
+        std.tasks.par_for_chunks_mut(mut crews, 1, { c, mut chunk =>
+            for d in 0..chunk[0].busy {
+                lend(mut chunk[0], d)
+                let below = std.mem.take(mut chunk[0].desks[d].errors[l - 1])
+                let x = into(chunk[0].desks[d], l)
+                let error = chunk[0].desks[d].errors[l].view_of()
+                for k in 0..x.len() {
+                    let ch = k % deep
+                    let even = (x[k] - usual.mean[ch]) * usual.shrink[ch]
+                    below[k] = (error[k] - (sum[ch] / n).to_f32() - even * (along[ch] / n).to_f32()) * model.weights[p.at + ch] * usual.shrink[ch]
+                }
+                add_skipped(model, mut below, chunk[0].desks[d], l)
+                chunk[0].desks[d].errors[l - 1] = move below
+                blame_parts(model, mut chunk[0].desks[d], luck + (c * each + d) * CHANCES, if i > 0 { stops[i - 1] + 1 } else { 0 }, l)
+                lend(mut chunk[0], d)
+            }
+        })
+    }
+    found
+}
+
+/// Evens out with a known average and spread, then adds the learned gain and bias.
+priv fn even_out(x: [f32], mut out: [f32], mean: [f32], shrink: [f32], learned: [f32]) {
+    let deep = mean.len()
+    let at: u64 = 0
+    while at < x.len() {
+        for d in 0..deep { out[at + d] = (x[at + d] - mean[d]) * shrink[d] * learned[d] + learned[deep + d] }
+        at += deep
+    }
+}
+
+/// Moves what `batch_norm` finds usual a little towards what this batch looked like.
+priv fn remember(model: Model, mut usual: Vec<f32>, found: [Usual], share: f32) {
+    let i: u64 = 0
+    for p in model.parts {
+        if p.kind != .Batch { continue }
+        for d in 0..p.deep {
+            let mean = p.at + 2 * p.deep + d
+            let wide = mean + p.deep
+            usual[mean] += (found[i].mean[d] - usual[mean]) * FRESH * share
+            usual[wide] += (found[i].wide[d] - usual[wide]) * FRESH * share
+        }
+        i += 1
+    }
+}
+
+/// The part of the weights that isn't learned but remembered. AdamW doesn't get to change those.
+priv fn put_back(mut model: Model, usual: [f32]) {
+    for p in model.parts.clone() {
+        if p.kind == .Batch { copy(mut model.weights[p.at + 2 * p.deep..p.at + 4 * p.deep], usual[p.at + 2 * p.deep..p.at + 4 * p.deep]) }
+    }
+}
+
+/// `study` for models with `batch_norm`.
+priv fn study_together(mut model: Model, inputs: [f32], labels: [u64], wanted: [f32], how: Course) -> Vec<f64> needs { std.tasks.Tasks } {
+    let width = model.high * model.wide * model.deep
+    let count = inputs.len() / width
+    let each = (how.batch + 15) / 16
+    let crews: Vec<Crew> = []
+    for _ in 0..(how.batch + each - 1) / each { crews.push(crew_for(model, each)) }
+    let mean = zeros(model.weights.len())
+    let spread_of = zeros(model.weights.len())
+    let usual = model.weights.clone()
+    let order: Vec<u64> = []
+    for i in 0..count { order.push(i) }
+    let losses: Vec<f64> = []
+    let draws: u64 = 0
+    let step: u64 = 0
+    let steps = how.epochs * ((count + how.batch - 1) / how.batch)
+    let warm = std.num.max(steps / 20, 1)
+    let n = model.outputs()
+    for _ in 0..how.epochs {
+        shuffle(mut order, how.seed + 1, mut draws)
+        let loss: f64 = 0.0
+        let start: u64 = 0
+        while start < count {
+            let many = std.num.min(how.batch, count - start)
+            for c in 0..crews.len() {
+                crews[c].busy = std.num.min(many, (c + 1) * each) - std.num.min(many, c * each)
+                clear(mut crews[c].slope)
+                for d in 0..each { crews[c].desks[d].loss = 0.0 }
+            }
+            let answers: Vec<u64> = []
+            let goals: Vec<f32> = []
+            for i in order[start..start + many] {
+                if labels.len() > 0 { answers.push(labels[i]) } else { for k in i * n..(i + 1) * n { goals.push(wanted[k]) } }
+            }
+            let luck = luck_of(how, step, 0)
+            std.tasks.par_for_chunks_mut(mut crews, 1, { c, mut chunk =>
+                for d in 0..chunk[0].busy {
+                    show(inputs, order[start..start + many], c * each + d, mut chunk[0].desks[d].input, model, how, luck)
+                }
+            })
+            let found = work_together(model, mut crews, many, how, answers, goals, luck, each)
+            let slope = std.mem.take(mut crews[0].slope)
+            for c in 0..crews.len() {
+                if c > 0 { add(mut slope, crews[c].slope) }
+                for d in 0..crews[c].busy { loss += crews[c].desks[d].loss }
+            }
+            let pace = pace_at(step, steps, warm)
+            step += 1
+            adamw(mut model.weights, mut mean, mut spread_of, mut slope, 1.0 / many.to_f32(), how.rate * pace, how.decay, step)
+            remember(model, mut usual, found, many.to_f32() / how.batch.to_f32())
+            put_back(mut model, usual)
+            crews[0].slope = move slope
+            start += many
+        }
+        losses.push(loss / count.to_f64())
+    }
+    losses
+}

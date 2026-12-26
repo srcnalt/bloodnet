@@ -1,0 +1,25 @@
+/// Learns to read handwritten digits.
+///     blood run -- data/digits.csv 30 128 64
+namespace digits
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    try {
+        let args = std.os.args()
+        let path = if args.len() > 0 { args[0] } else { "data/digits.csv" }
+        let epochs = if args.len() > 1 { std.num.max(std.num.parse_u64(args[1])?, 1) } else { 30 }
+        let sizes: Vec<u64> = [64]
+        for i in 2..std.num.max(args.len(), 2) { sizes.push(std.num.parse_u64(args[i])?) }
+        if sizes.len() == 1 { sizes.push(128) }
+        sizes.push(10)
+
+        let (lessons, exam) = bloodnet.Dataset.from_csv(std.sys.Fs.read_text(path)?, 64)?.split(1500)
+        let net = bloodnet.Net.new(sizes, 1)
+        let began = std.perf.now_ns()
+        let losses = net.train(lessons, epochs: epochs)
+        let ms = (std.perf.now_ns() - began).to_f64() / 1000000.0
+        std.sys.Stdio.write_out("ms=$ms loss=${losses[losses.len() - 1]} accuracy=${net.accuracy(exam)}\n")?
+        0
+    } catch {
+        _ => { std.sys.Stdio.eprintln("usage: digits [digits.csv] [epochs] [hidden sizes...]"); 1 }
+    }
+}

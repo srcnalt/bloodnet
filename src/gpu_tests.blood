@@ -1,0 +1,85 @@
+namespace bloodnet
+
+/// Trains twins on the processor and on the graphics card. Without a card there's nothing to compare.
+priv fn check_twins(mut model: Model, numbers: bool, how: Course) needs { GpuDriver, std.tasks.Tasks } fails { NoGpu } {
+    let width = model.high * model.wide * model.deep
+    let data = Dataset.new(width)
+    let wanted: Vec<f32> = []
+    for i in 0..50 {
+        let input: Vec<f32> = []
+        for k in 0..width { input.push((unit(20 + i, k) * 2.0 - 1.0).to_f32()) }
+        data.add(input, i % model.outputs())
+        for k in 0..model.outputs() { wanted.push(unit(90 + i, k).to_f32()) }
+    }
+    let twin = model.clone()
+    let there = try {
+        gpu_name()?
+        true
+    } catch { NoGpu { why } => {
+        assert !why.contains("error:")
+        false
+    } }
+    if !there { return }
+    let (ours, theirs) = if numbers { (model.fit(data.inputs, wanted, how), twin.fit_on_gpu(data.inputs, wanted, how)?) }
+        else { (model.train(data, how), twin.train_on_gpu(data, how)?) }
+    for e in 0..ours.len() { assert std.f64.abs(ours[e] - theirs[e]) < 0.002 * (1.0 + ours[e]) }
+    if !numbers { assert std.f64.abs(model.accuracy(data) - twin.accuracy_on_gpu(data)?) < 0.05 }
+}
+
+test "the graphics card learns the same as the processor: photos" {
+    let model = Model.new(13, 10, 3, 1)
+    model.conv(16, 3, 2)
+    model.norm()
+    model.relu()
+    model.conv(16, 3)
+    model.norm()
+    model.skip(3)
+    model.pool(2)
+    model.conv(40, 5)
+    model.relu()
+    model.average()
+    model.drop(0.2)
+    model.dense(4)
+    provide { GpuDriver, std.tasks.PoolTasks } { check_twins(mut model, false, Course { epochs: 2, batch: 16, flip: true, shift: 2 })? }
+}
+
+test "the graphics card learns the same as the processor: sounds and numbers" {
+    let model = Model.new(1, 90, 1, 2)
+    model.conv(8, 7, 3)
+    model.relu()
+    model.pool(2)
+    model.dense(70)
+    model.relu()
+    model.dense(3)
+    provide { GpuDriver, std.tasks.PoolTasks } { check_twins(mut model, true, Course { epochs: 2, batch: 7 })? }
+}
+
+test "the graphics card learns the same as the processor: evening out over a batch" {
+    let model = Model.new(11, 8, 3, 1)
+    model.conv(12, 3)
+    model.batch_norm()
+    model.relu()
+    model.conv(12, 3)
+    model.batch_norm()
+    model.skip(3)
+    model.relu()
+    model.pool(2)
+    model.conv(40, 3)
+    model.batch_norm()
+    model.average()
+    model.dense(4)
+    provide { GpuDriver, std.tasks.PoolTasks } { check_twins(mut model, false, Course { epochs: 2, batch: 16, flip: true, zoom: 0.3, colour: 0.4, mix: 0.6, smooth: 0.1, room: 20000 })? }
+}
+
+test "looking again mirrors a photo and moves closer to the middle" {
+    let model = Model.new(4, 4, 1, 1)
+    let photo: Vec<f32> = []
+    for i in 0..16u64 { photo.push(i.to_f32()) }
+    let view = zeros(16)
+    look_again(photo, mut view, model, 1)
+    for y in 0..4u64 { for z in 0..4u64 { assert std.f32.abs(view[y * 4 + z] - photo[y * 4 + 3 - z]) < 0.0001 } }
+    look_again(photo, mut view, model, 4)
+    // The middle 80%: the corners move 0.3 of a pixel inwards, down and to the right.
+    assert std.f32.abs(view[0] - 1.5) < 0.001
+    assert std.f32.abs(view[15] - 13.5) < 0.001
+}

@@ -1,0 +1,449 @@
+/// Automatic differentiation. Write any calculation with a `Tape`: it keeps every step, and `back` works out how much each
+/// number in it changed the result. A model of your own is a struct that says how to work out its loss:
+///
+///     struct Curve { inputs: Vec<f32>, wanted: Vec<f32>, a: bloodnet.Table, b: bloodnet.Table }
+///
+///     impl bloodnet.CustomModel for Curve {
+///         fn loss(it: Curve, mut t: bloodnet.Tape, w: bloodnet.Weights, k: u64) -> bloodnet.Var {
+///             let i = k % it.inputs.len()
+///             let x = t.input(1, 1, [it.inputs[i]])
+///             let hidden = t.tanh(t.matmul(x, t.weight(w, it.a)))
+///             let miss = t.sub(t.matmul(hidden, t.weight(w, it.b)), t.input(1, 1, [it.wanted[i]]))
+///             t.mul(miss, miss)
+///         }
+///     }
+///
+///     let weights = bloodnet.Weights.new(1)            // seed
+///     let curve = Curve { inputs, wanted, a: weights.random(1, 8), b: weights.random(8, 1) }
+///     provide { std.tasks.PoolTasks } { weights.learn(curve, steps: 2000) }
+///
+/// Everything is a table of rows and columns. In `add`, `sub`, `mul` and `div`, a side with a single row or column is
+/// repeated to fit the other. Runs on the CPU. The layers of `Model` are faster for what they do.
+namespace bloodnet
+
+@derive(Copy, Eq)
+priv enum Op { Input, Weight, Add, Sub, Mul, Div, Line, MatMul, Transpose, Reshape, Exp, Log, Sqrt, Tanh, Sigmoid, Relu, Sin, Cos, Sum, SumRows, SumCols, Softmax, Surprise, Pick, Columns, Join, Conv }
+
+/// A table on the tape.
+@derive(Copy)
+pub struct Var { at: u64, rows: u64, cols: u64 }
+
+/// One step of the calculation: what was done to which tables. `k` and `spot` belong to the operation.
+priv struct Step { op: Op, a: Var, b: Var, k: f32, spot: u64, learns: bool, picks: Vec<u64>, part: Part }
+
+/// A calculation and all its values. Make a new one for every example.
+pub struct Tape { steps: Vec<Step>, values: Vec<Vec<f32>>, errors: Vec<Vec<f32>> }
+
+pub fn Tape.new() -> Tape { Tape { steps: [], values: [], errors: [] } }
+
+/// What came out, row by row.
+pub fn Tape.value(tape: Tape, x: Var) -> Vec<f32> { tape.values[x.at].clone() }
+
+/// How much each number of `x` changed the result, after `back`.
+pub fn Tape.slope(tape: Tape, x: Var) -> Vec<f32> requires x.at < tape.errors.len() { tape.errors[x.at].clone() }
+
+priv fn plain_part() -> Part {
+    Part { kind: .Conv, high: 1, wide: 1, deep: 1, out_high: 1, out_wide: 1, out_deep: 1, size_high: 1, size_wide: 1, step_high: 1, step_wide: 1, chance: 0.0, at: 0 }
+}
+
+priv fn put(mut tape: Tape, op: Op, a: Var, b: Var, rows: u64, cols: u64, move value: Vec<f32>) -> Var {
+    let at = tape.steps.len()
+    let learns = op == .Weight || (op != .Input && (tape.steps[a.at].learns || tape.steps[b.at].learns))
+    tape.steps.push(Step { op, a, b, k: 0.0, spot: 0, learns, picks: [], part: plain_part() })
+    tape.values.push(move value)
+    Var { at, rows, cols }
+}
+
+/// Numbers that go into the calculation, row by row. They don't learn.
+pub fn Tape.input(mut tape: Tape, rows: u64, cols: u64, numbers: [f32]) -> Var requires numbers.len() == rows * cols && rows * cols > 0 {
+    let none = Var { at: 0, rows: 0, cols: 0 }
+    put(mut tape, .Input, none, none, rows, cols, numbers.to_vec())
+}
+
+/// One of the tables that learn.
+pub fn Tape.weight(mut tape: Tape, weights: Weights, which: Table) -> Var {
+    let none = Var { at: 0, rows: 0, cols: 0 }
+    let x = put(mut tape, .Weight, none, none, which.rows, which.cols, weights.values[which.at..which.at + which.rows * which.cols].to_vec())
+    tape.steps[x.at].spot = which.at
+    x
+}
+
+priv fn fits(a: u64, b: u64) -> bool { a == b || a == 1 || b == 1 }
+
+priv fn pair(mut tape: Tape, op: Op, a: Var, b: Var) -> Var {
+    // The sizes must match, or be 1.
+    assert fits(a.rows, b.rows) && fits(a.cols, b.cols)
+    let rows = std.num.max(a.rows, b.rows)
+    let cols = std.num.max(a.cols, b.cols)
+    let out = Vec.with_capacity<f32>(rows * cols)
+    for r in 0..rows {
+        for c in 0..cols {
+            let x = tape.values[a.at][(r % a.rows) * a.cols + c % a.cols]
+            let y = tape.values[b.at][(r % b.rows) * b.cols + c % b.cols]
+            out.push(match op { .Add => x + y, .Sub => x - y, .Mul => x * y, _ => x / y })
+        }
+    }
+    put(mut tape, op, a, b, rows, cols, move out)
+}
+
+pub fn Tape.add(mut tape: Tape, a: Var, b: Var) -> Var { pair(mut tape, .Add, a, b) }
+
+pub fn Tape.sub(mut tape: Tape, a: Var, b: Var) -> Var { pair(mut tape, .Sub, a, b) }
+
+/// Number by number. For the matrix product, see `matmul`.
+pub fn Tape.mul(mut tape: Tape, a: Var, b: Var) -> Var { pair(mut tape, .Mul, a, b) }
+
+pub fn Tape.div(mut tape: Tape, a: Var, b: Var) -> Var { pair(mut tape, .Div, a, b) }
+
+/// `x * by + plus`, with plain numbers.
+pub fn Tape.scale(mut tape: Tape, x: Var, by: f32, plus: f32 = 0.0) -> Var {
+    let out = tape.values[x.at].clone()
+    for i in 0..out.len() { out[i] = out[i] * by + plus }
+    let y = put(mut tape, .Line, x, x, x.rows, x.cols, move out)
+    tape.steps[y.at].k = by
+    y
+}
+
+/// The matrix product.
+pub fn Tape.matmul(mut tape: Tape, a: Var, b: Var) -> Var requires a.cols == b.rows {
+    let out = zeros(a.rows * b.cols)
+    add_product(mut out, tape.values[a.at], a.cols, 1, tape.values[b.at], a.rows, a.cols, b.cols)
+    put(mut tape, .MatMul, a, b, a.rows, b.cols, move out)
+}
+
+priv fn flipped(x: [f32], rows: u64, cols: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(x.len())
+    for c in 0..cols { for r in 0..rows { out.push(x[r * cols + c]) } }
+    out
+}
+
+/// Rows become columns.
+pub fn Tape.transpose(mut tape: Tape, x: Var) -> Var {
+    let out = flipped(tape.values[x.at], x.rows, x.cols)
+    put(mut tape, .Transpose, x, x, x.cols, x.rows, move out)
+}
+
+/// The same numbers, laid out in other rows and columns.
+pub fn Tape.reshape(mut tape: Tape, x: Var, rows: u64, cols: u64) -> Var requires rows * cols == x.rows * x.cols {
+    let out = tape.values[x.at].clone()
+    put(mut tape, .Reshape, x, x, rows, cols, move out)
+}
+
+priv fn each(mut tape: Tape, op: Op, x: Var) -> Var {
+    let out = tape.values[x.at].clone()
+    for i in 0..out.len() {
+        let v = out[i].to_f64()
+        out[i] = (match op {
+            .Exp => std.f64.exp(v), .Log => std.f64.ln(v), .Sqrt => std.f64.sqrt(v), .Tanh => std.f64.tanh(v),
+            .Sigmoid => 1.0 / (1.0 + std.f64.exp(-v)), .Relu => std.num.max(v, 0.0), .Sin => std.f64.sin(v), _ => std.f64.cos(v)
+        }).to_f32()
+    }
+    put(mut tape, op, x, x, x.rows, x.cols, move out)
+}
+
+pub fn Tape.exp(mut tape: Tape, x: Var) -> Var { each(mut tape, .Exp, x) }
+
+/// The natural logarithm.
+pub fn Tape.log(mut tape: Tape, x: Var) -> Var { each(mut tape, .Log, x) }
+
+pub fn Tape.sqrt(mut tape: Tape, x: Var) -> Var { each(mut tape, .Sqrt, x) }
+
+pub fn Tape.tanh(mut tape: Tape, x: Var) -> Var { each(mut tape, .Tanh, x) }
+
+pub fn Tape.sigmoid(mut tape: Tape, x: Var) -> Var { each(mut tape, .Sigmoid, x) }
+
+pub fn Tape.relu(mut tape: Tape, x: Var) -> Var { each(mut tape, .Relu, x) }
+
+pub fn Tape.sin(mut tape: Tape, x: Var) -> Var { each(mut tape, .Sin, x) }
+
+pub fn Tape.cos(mut tape: Tape, x: Var) -> Var { each(mut tape, .Cos, x) }
+
+/// All numbers added up.
+pub fn Tape.sum(mut tape: Tape, x: Var) -> Var {
+    let total: f64 = 0.0
+    for v in tape.values[x.at] { total += v.to_f64() }
+    put(mut tape, .Sum, x, x, 1, 1, [total.to_f32()])
+}
+
+/// The average of all numbers.
+pub fn Tape.mean(mut tape: Tape, x: Var) -> Var {
+    let total = tape.sum(x)
+    tape.scale(total, 1.0 / (x.rows * x.cols).to_f32())
+}
+
+/// Adds the rows up into one row.
+pub fn Tape.sum_rows(mut tape: Tape, x: Var) -> Var {
+    let out = zeros(x.cols)
+    for r in 0..x.rows { add(mut out, row(tape.values[x.at], r, x.cols)) }
+    put(mut tape, .SumRows, x, x, 1, x.cols, move out)
+}
+
+/// Adds the columns up into one column.
+pub fn Tape.sum_cols(mut tape: Tape, x: Var) -> Var {
+    let out = zeros(x.rows)
+    for r in 0..x.rows { for v in row(tape.values[x.at], r, x.cols) { out[r] += v } }
+    put(mut tape, .SumCols, x, x, x.rows, 1, move out)
+}
+
+/// Turns the scores in each row into odds that add up to 1.
+pub fn Tape.softmax(mut tape: Tape, x: Var) -> Var {
+    let out = tape.values[x.at].clone()
+    for r in 0..x.rows { softmax(mut out[r * x.cols..(r + 1) * x.cols]) }
+    put(mut tape, .Softmax, x, x, x.rows, x.cols, move out)
+}
+
+/// The loss for picking the right column in each row, averaged over the rows. `x` holds scores, before `softmax`.
+pub fn Tape.cross_entropy(mut tape: Tape, x: Var, labels: [u64]) -> Var requires labels.len() == x.rows {
+    let loss: f64 = 0.0
+    for r in 0..x.rows {
+        assert labels[r] < x.cols
+        let scores = row(tape.values[x.at], r, x.cols)
+        let most = scores[largest(scores)].to_f64()
+        let total: f64 = 0.0
+        for v in scores { total += std.f64.exp(v.to_f64() - most) }
+        loss += std.f64.ln(total) + most - scores[labels[r]].to_f64()
+    }
+    let y = put(mut tape, .Surprise, x, x, 1, 1, [(loss / x.rows.to_f64()).to_f32()])
+    tape.steps[y.at].picks = labels.to_vec()
+    y
+}
+
+/// The rows with these numbers, in this order. With a table of weights, that's an embedding.
+pub fn Tape.pick(mut tape: Tape, x: Var, rows: [u64]) -> Var requires rows.len() > 0 {
+    let out = Vec.with_capacity<f32>(rows.len() * x.cols)
+    for r in rows {
+        assert r < x.rows
+        for v in row(tape.values[x.at], r, x.cols) { out.push(v) }
+    }
+    let y = put(mut tape, .Pick, x, x, rows.len(), x.cols, move out)
+    tape.steps[y.at].picks = rows.to_vec()
+    y
+}
+
+/// The columns `from` up to `to`, without `to` itself.
+pub fn Tape.columns(mut tape: Tape, x: Var, from: u64, to: u64) -> Var requires from < to && to <= x.cols {
+    let out = Vec.with_capacity<f32>(x.rows * (to - from))
+    for r in 0..x.rows { for c in from..to { out.push(tape.values[x.at][r * x.cols + c]) } }
+    let y = put(mut tape, .Columns, x, x, x.rows, to - from, move out)
+    tape.steps[y.at].spot = from
+    y
+}
+
+/// Puts `b` to the right of `a`.
+pub fn Tape.join(mut tape: Tape, a: Var, b: Var) -> Var requires a.rows == b.rows {
+    let out = Vec.with_capacity<f32>(a.rows * (a.cols + b.cols))
+    for r in 0..a.rows {
+        for v in row(tape.values[a.at], r, a.cols) { out.push(v) }
+        for v in row(tape.values[b.at], r, b.cols) { out.push(v) }
+    }
+    put(mut tape, .Join, a, b, a.rows, a.cols + b.cols, move out)
+}
+
+/// Slides windows of `size` x `size` over a photo that is `high` rows of pixels tall. `x` has one row per pixel and one
+/// column per channel, and so has the result. `windows` has one row per window, of `size` x `size` x channels numbers. For
+/// a sound, `high` is 1 and a window covers `size` samples.
+pub fn Tape.conv(mut tape: Tape, x: Var, windows: Var, high: u64, size: u64, step: u64 = 1) -> Var
+    requires high > 0 && x.rows % high == 0 && size % 2 == 1 && step > 0 {
+    let flat = high == 1
+    let wide = x.rows / high
+    let p = Part {
+        kind: .Conv, high, wide, deep: x.cols, out_high: if flat { 1 } else { (high - 1) / step + 1 }, out_wide: (wide - 1) / step + 1, out_deep: windows.rows,
+        size_high: if flat { 1 } else { size }, size_wide: size, step_high: if flat { 1 } else { step }, step_wide: step, chance: 0.0, at: 0
+    }
+    let n = p.size_high * p.size_wide * p.deep
+    assert windows.cols == n
+    let stops = p.out_high * p.out_wide
+    let seen = zeros(stops * n)
+    gather(p, tape.values[x.at], mut seen)
+    let out = zeros(stops * p.out_deep)
+    times(tape.values[windows.at], n, seen, mut out, stops)
+    let y = put(mut tape, .Conv, x, windows, stops, p.out_deep, move out)
+    tape.steps[y.at].part = p
+    y
+}
+
+/// Works backwards from `result`, a single number, to how much everything before it changed it. See `slope`.
+pub fn Tape.back(mut tape: Tape, result: Var) requires result.rows == 1 && result.cols == 1 {
+    tape.errors = []
+    for v in tape.values { tape.errors.push(zeros(v.len())) }
+    tape.errors[result.at][0] = 1.0
+    let at = result.at + 1
+    while at > 0 {
+        at -= 1
+        if tape.steps[at].learns { step_back(mut tape, at) }
+    }
+}
+
+priv fn step_back(mut tape: Tape, at: u64) {
+    let op = tape.steps[at].op
+    if op == .Input || op == .Weight { return }
+    let a = tape.steps[at].a
+    let b = tape.steps[at].b
+    let rows = a.rows
+    let cols = a.cols
+    let error = std.mem.take(mut tape.errors[at])
+    // What goes back to `a` and `b`.
+    let to_a = zeros(a.rows * a.cols)
+    let to_b = zeros(if op == .Join || op == .MatMul || op == .Conv || op == .Add || op == .Sub || op == .Mul || op == .Div { b.rows * b.cols } else { 0 })
+    match op {
+        .Add | .Sub | .Mul | .Div => {
+            let wide = std.num.max(a.cols, b.cols)
+            for r in 0..error.len() / wide {
+                for c in 0..wide {
+                    let e = error[r * wide + c]
+                    let i = (r % a.rows) * a.cols + c % a.cols
+                    let j = (r % b.rows) * b.cols + c % b.cols
+                    let x = tape.values[a.at][i]
+                    let y = tape.values[b.at][j]
+                    to_a[i] += match op { .Mul => e * y, .Div => e / y, _ => e }
+                    to_b[j] += match op { .Add => e, .Sub => -e, .Mul => e * x, _ => -e * x / (y * y) }
+                }
+            }
+        }
+        .Line => add_scaled(mut to_a, error, tape.steps[at].k)
+        .MatMul => {
+            // a x b: a gets error x b on its side, b gets a on its side x error.
+            if tape.steps[a.at].learns { times(tape.values[b.at], b.cols, error, mut to_a, a.rows) }
+            if tape.steps[b.at].learns { add_product(mut to_b, tape.values[a.at], 1, a.cols, error, b.rows, a.rows, b.cols) }
+        }
+        .Transpose => to_a = flipped(error, cols, rows)
+        .Reshape => copy(mut to_a, error)
+        .Exp | .Log | .Sqrt | .Tanh | .Sigmoid | .Relu | .Sin | .Cos => for i in 0..error.len() {
+            let x = tape.values[a.at][i]
+            let y = tape.values[at][i]
+            to_a[i] = error[i] * match op {
+                .Exp => y, .Log => 1.0 / x, .Sqrt => 0.5 / y, .Tanh => 1.0 - y * y, .Sigmoid => y * (1.0 - y), .Relu => if x > 0.0 { 1.0 } else { 0.0 },
+                .Sin => std.f64.cos(x.to_f64()).to_f32(), _ => -std.f64.sin(x.to_f64()).to_f32()
+            }
+        }
+        .Sum => for i in 0..to_a.len() { to_a[i] = error[0] }
+        .SumRows => for i in 0..to_a.len() { to_a[i] = error[i % cols] }
+        .SumCols => for i in 0..to_a.len() { to_a[i] = error[i / cols] }
+        .Softmax => for r in 0..rows {
+            let odds = row(tape.values[at], r, cols)
+            let even = dot(odds, row(error, r, cols))
+            for c in 0..cols { to_a[r * cols + c] = odds[c] * (error[r * cols + c] - even) }
+        }
+        .Surprise => {
+            copy(mut to_a, tape.values[a.at])
+            for r in 0..rows {
+                softmax(mut to_a[r * cols..(r + 1) * cols])
+                to_a[r * cols + tape.steps[at].picks[r]] -= 1.0
+            }
+            scale(mut to_a, error[0] / rows.to_f32())
+        }
+        .Pick => for i in 0..tape.steps[at].picks.len() {
+            let r = tape.steps[at].picks[i]
+            add(mut to_a[r * cols..(r + 1) * cols], row(error, i, cols))
+        }
+        .Columns => {
+            let from = tape.steps[at].spot
+            let wide = error.len() / rows
+            for r in 0..rows { copy(mut to_a[r * cols + from..r * cols + from + wide], row(error, r, wide)) }
+        }
+        .Join => {
+            let wide = cols + b.cols
+            for r in 0..rows {
+                copy(mut to_a[r * cols..(r + 1) * cols], error[r * wide..r * wide + cols])
+                copy(mut to_b[r * b.cols..(r + 1) * b.cols], error[r * wide + cols..(r + 1) * wide])
+            }
+        }
+        .Conv => {
+            let p = tape.steps[at].part
+            let n = p.size_high * p.size_wide * p.deep
+            let stops = p.out_high * p.out_wide
+            let seen = zeros(stops * n)
+            if tape.steps[b.at].learns {
+                gather(p, tape.values[a.at], mut seen)
+                blame_weights(n, seen, error, stops, mut to_b)
+            }
+            if tape.steps[a.at].learns {
+                blame_inputs(tape.values[b.at], n, error, stops, mut seen)
+                spread(p, seen, mut to_a)
+            }
+        }
+        _ => {}
+    }
+    add(mut tape.errors[a.at], to_a)
+    if to_b.len() > 0 { add(mut tape.errors[b.at], to_b) }
+    tape.errors[at] = move error
+}
+
+/// One of the tables in `Weights`.
+@derive(Copy, std.Json)
+pub struct Table { at: u64, rows: u64, cols: u64 }
+
+/// The numbers a custom model learns, in tables.
+@derive(std.Json)
+pub struct Weights { seed: u64, values: Vec<f32> }
+
+/// No tables yet. The same seed gives the same numbers.
+pub fn Weights.new(seed: u64) -> Weights { Weights { seed, values: [] } }
+
+/// Adds a table of random numbers, smaller when it has more rows. For `matmul(x, table)`.
+pub fn Weights.random(mut weights: Weights, rows: u64, cols: u64) -> Table requires rows * cols > 0 {
+    let at = weights.values.len()
+    let k = at
+    let seed = weights.seed
+    scatter(mut weights.values, mut k, seed, rows * cols, std.f64.sqrt(3.0 / rows.to_f64()))
+    Table { at, rows, cols }
+}
+
+/// Adds a table that starts with the same number everywhere.
+pub fn Weights.filled(mut weights: Weights, rows: u64, cols: u64, number: f32) -> Table requires rows * cols > 0 {
+    let at = weights.values.len()
+    for _ in 0..rows * cols { weights.values.push(number) }
+    Table { at, rows, cols }
+}
+
+/// How many numbers it learns.
+pub fn Weights.size(weights: Weights) -> u64 { weights.values.len() }
+
+/// What one CPU core needs to work on an example by itself.
+priv struct Sheet { slope: Vec<f32>, loss: f64 }
+
+/// A model of your own. `loss` works out how wrong it is on example `k`, which counts up from 0 for as long as it trains.
+pub trait CustomModel { fn loss(it: Self, mut t: Tape, w: Weights, k: u64) -> Var }
+
+/// Makes the loss of `model` as small as it can. Each step runs it on `batch` examples, side by side on the CPU cores.
+/// Returns the average loss of each step.
+pub fn Weights.learn<F: CustomModel + std.Shareable>(mut weights: Weights, model: F, how: Study) -> Vec<f64> needs { std.tasks.Tasks }
+    requires how.batch > 0 && weights.values.len() > 0 {
+    let sheets: Vec<Sheet> = []
+    for _ in 0..how.batch { sheets.push(Sheet { slope: zeros(weights.values.len()), loss: 0.0 }) }
+    let mean = zeros(weights.values.len())
+    let spread_of = zeros(weights.values.len())
+    let losses: Vec<f64> = []
+    let warm = std.num.max(how.steps / 20, 1)
+    for step in 0..how.steps {
+        std.tasks.par_for_chunks_mut(mut sheets, 1, { b, mut sheet =>
+            let tape = Tape.new()
+            let loss = model.loss(mut tape, weights, step * how.batch + b)
+            tape.back(loss)
+            sheet[0].loss = tape.values[loss.at][0].to_f64()
+            for i in 0..tape.steps.len() {
+                if tape.steps[i].op != .Weight { continue }
+                let from = tape.steps[i].spot
+                add(mut sheet[0].slope[from..from + tape.errors[i].len()], tape.errors[i])
+            }
+        })
+        let slope = std.mem.take(mut sheets[0].slope)
+        let loss = sheets[0].loss
+        for b in 1..how.batch {
+            loss += sheets[b].loss
+            add(mut slope, sheets[b].slope)
+            clear(mut sheets[b].slope)
+        }
+        losses.push(loss / how.batch.to_f64())
+        // One wild step may not throw it off course.
+        let share = 1.0 / std.num.max(how.batch.to_f32(), std.f32.sqrt(dot(slope, slope)))
+        adamw(mut weights.values, mut mean, mut spread_of, mut slope, share, how.rate * pace_at(step, how.steps, warm), how.decay, step + 1)
+        sheets[0].slope = move slope
+    }
+    losses
+}
+
+/// The weights as text, to keep in a file.
+pub fn Weights.save(weights: Weights) -> str { std.json.encode(weights) }
+
+pub fn Weights.load(text: str) -> Weights fails { std.json.Bad } { std.json.decode<Weights>(text)? }

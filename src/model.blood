@@ -1,0 +1,701 @@
+/// Build your own net out of layers, for photos, sounds or plain numbers:
+///
+///     let model = bloodnet.Model.new(28, 28, 1, 1)     // 28 x 28 pixels, 1 colour, seed 1
+///     model.conv(16, 3)
+///     model.relu()
+///     model.pool(2)
+///     model.dense(10)
+///     model.train(photos, epochs: 5)
+///
+/// A photo is `high` x `wide` x `deep`, row by row, with a pixel's colours side by side. A sound is 1 x samples x 1.
+/// Plain numbers are 1 x 1 x how many. Text is 1 x tokens x 1, see `sequence.blood`.
+namespace bloodnet
+
+@derive(Copy, Eq, std.Json)
+pub enum Kind { Conv, Dense, Relu, Pool, Average, Drop, Norm, Skip, Batch, Embed, Attention, Rms, Linear, Swiglu }
+
+/// One layer: what goes in, what comes out, and where its weights start.
+@derive(Copy, std.Json)
+pub struct Part {
+    kind: Kind,
+    high: u64, wide: u64, deep: u64,
+    out_high: u64, out_wide: u64, out_deep: u64,
+    /// The window a conv or pool layer slides over its input, and how far it moves each time.
+    size_high: u64, size_wide: u64, step_high: u64, step_wide: u64,
+    /// Chance that `Drop` silences a number.
+    chance: f32,
+    /// For `Skip`, the layer whose output is added.
+    at: u64,
+}
+
+@derive(std.Json)
+pub struct Model { high: u64, wide: u64, deep: u64, seed: u64, parts: Vec<Part>, weights: Vec<f32> }
+
+/// How to train a `Model`. Every field has a default.
+pub struct Course {
+    epochs: u64 = 10,
+    batch: u64 = 32,
+    rate: f32 = 0.002,
+    /// How strongly AdamW pulls weights back towards zero.
+    decay: f32 = 0.01,
+    seed: u64 = 1,
+    /// Shows half of the photos mirrored, a new half each epoch.
+    flip: bool = false,
+    /// Shows every example moved by up to this many pixels in each direction.
+    shift: u64 = 0,
+    /// Shows a random part of every example, stretched to full size. 0.35 means at least 35% of it. 0 turns it off.
+    zoom: f32 = 0.0,
+    /// Changes how strong, bright and contrasty the colours are, by chance. 0.4 is a lot, 0 turns it off.
+    colour: f32 = 0.0,
+    /// How often a patch of another example is pasted in. The right answer is then a bit of both. Only for `train`.
+    mix: f32 = 0.0,
+    /// How much of the right answer is spread over all labels, so the model never gets too sure. Only for `train`.
+    smooth: f32 = 0.0,
+    /// How many bytes of examples the graphics card holds at a time. More than that goes over in blocks.
+    room: u64 = 805306368,
+}
+
+/// Every example of every step draws its own chances: one row per layer, and the last one is for `show`.
+priv const CHANCES: u64 = 4096
+
+priv fn luck_of(how: Course, step: u64, s: u64) -> u64 { how.seed * 1000003 + (step * how.batch + s + 1) * CHANCES }
+
+/// An empty model for inputs of this size. Add layers to it. The same seed gives the same model.
+pub fn Model.new(high: u64, wide: u64, deep: u64, seed: u64) -> Model requires high * wide * deep > 0 {
+    Model { high, wide, deep, seed, parts: [], weights: [] }
+}
+
+/// How many weights it has.
+pub fn Model.size(model: Model) -> u64 { model.weights.len() }
+
+/// How many numbers come out.
+pub fn Model.outputs(model: Model) -> u64 {
+    let n = model.parts.len()
+    if n == 0 { model.high * model.wide * model.deep } else { out_len(model.parts[n - 1]) }
+}
+
+priv fn in_len(p: Part) -> u64 { p.high * p.wide * p.deep }
+priv fn out_len(p: Part) -> u64 { p.out_high * p.out_wide * p.out_deep }
+
+/// A layer that changes nothing yet, fed by the last one.
+priv fn next_part(model: Model, kind: Kind) -> Part {
+    let n = model.parts.len()
+    let (high, wide, deep) = if n == 0 { (model.high, model.wide, model.deep) } else { (model.parts[n - 1].out_high, model.parts[n - 1].out_wide, model.parts[n - 1].out_deep) }
+    Part {
+        kind, high, wide, deep, out_high: high, out_wide: wide, out_deep: deep,
+        size_high: 1, size_wide: 1, step_high: 1, step_wide: 1, chance: 0.0, at: model.weights.len()
+    }
+}
+
+/// Weights for `outputs` neurons that each look at `inputs` numbers, then a bias for each neuron.
+priv fn grow(mut model: Model, inputs: u64, outputs: u64) {
+    let k = model.weights.len()
+    let seed = model.seed
+    scatter(mut model.weights, mut k, seed, inputs * outputs, std.f64.sqrt(3.0 / inputs.to_f64()))
+    for _ in 0..outputs { model.weights.push(0.0) }
+}
+
+/// Slides `channels` small windows of `size` x `size` over a photo, or of `size` samples over a sound.
+/// Each window learns to spot one thing. A `step` above 1 skips ahead, which shrinks the output.
+pub fn Model.conv(mut model: Model, channels: u64, size: u64, step: u64 = 1) requires channels > 0 && size % 2 == 1 && step > 0 {
+    let p = next_part(model, .Conv)
+    let flat = p.high == 1
+    p.size_high = if flat { 1 } else { size }
+    p.size_wide = size
+    p.step_high = if flat { 1 } else { step }
+    p.step_wide = step
+    p.out_high = (p.high - 1) / p.step_high + 1
+    p.out_wide = (p.wide - 1) / p.step_wide + 1
+    p.out_deep = channels
+    model.parts.push(p)
+    grow(mut model, p.size_high * p.size_wide * p.deep, channels)
+}
+
+/// Every output looks at every input.
+pub fn Model.dense(mut model: Model, outputs: u64) requires outputs > 0 {
+    let p = next_part(model, .Dense)
+    p.out_high = 1
+    p.out_wide = 1
+    p.out_deep = outputs
+    model.parts.push(p)
+    grow(mut model, in_len(p), outputs)
+}
+
+/// Turns negative numbers into zero. Goes between layers, or they'd act as a single one.
+pub fn Model.relu(mut model: Model) { model.parts.push(next_part(model, .Relu)) }
+
+/// Keeps the largest number of each `size` x `size` square, or of each `size` samples of a sound.
+pub fn Model.pool(mut model: Model, size: u64) requires size > 0 {
+    let p = next_part(model, .Pool)
+    p.size_high = if p.high == 1 { 1 } else { size }
+    p.size_wide = size
+    p.step_high = p.size_high
+    p.step_wide = size
+    p.out_high = p.high / p.size_high
+    p.out_wide = p.wide / size
+    assert p.out_high > 0 && p.out_wide > 0
+    model.parts.push(p)
+}
+
+/// Averages each channel over the whole photo or sound.
+pub fn Model.average(mut model: Model) {
+    let p = next_part(model, .Average)
+    p.out_high = 1
+    p.out_wide = 1
+    model.parts.push(p)
+}
+
+/// Silences each number with this `chance` while training, so the model can't lean on any single one.
+pub fn Model.drop(mut model: Model, chance: f32) requires chance >= 0.0 && chance < 1.0 {
+    let p = next_part(model, .Drop)
+    p.chance = chance
+    model.parts.push(p)
+}
+
+/// Evens out the numbers: every 16 channels of an example get average 0 and spread 1, then a learned gain and bias
+/// for each channel. Deep models hardly learn without it or `batch_norm`. Goes after a `conv` of fewer than 16 channels,
+/// or of 16, 32, 48 and so on.
+pub fn Model.norm(mut model: Model) {
+    let p = next_part(model, .Norm)
+    assert p.deep < 16 || p.deep % 16 == 0
+    model.parts.push(p)
+    for _ in 0..p.deep { model.weights.push(1.0) }
+    for _ in 0..p.deep { model.weights.push(0.0) }
+}
+
+/// Adds what went into the last `layers` layers to what came out of them, so they only have to learn the difference.
+/// Those layers must keep the size as it is.
+pub fn Model.skip(mut model: Model, layers: u64) requires layers > 0 && layers < model.parts.len() {
+    let p = next_part(model, .Skip)
+    p.at = model.parts.len() - layers - 1
+    let from = model.parts[p.at]
+    assert from.out_high == p.high && from.out_wide == p.wide && from.out_deep == p.deep
+    model.parts.push(p)
+}
+
+/// How many channels `norm` evens out together.
+priv fn team_of(deep: u64) -> u64 { if deep % 16 == 0 { 16 } else { deep } }
+
+/// What one CPU core needs to work through examples by itself.
+priv struct Bench { input: Vec<f32>, outs: Vec<Vec<f32>>, errors: Vec<Vec<f32>>, seen: Vec<f32>, back: Vec<f32>, slope: Vec<f32>, loss: f64, minds: Vec<Vec<Head>>, turns: Vec<Compass> }
+
+priv fn bench_for(model: Model, learns: bool) -> Bench {
+    let bench = Bench { input: zeros(if learns { model.high * model.wide * model.deep } else { 0 }), outs: [], errors: [], seen: [], back: [], slope: [], loss: 0.0, minds: [], turns: [] }
+    let most: u64 = 0
+    for p in model.parts {
+        bench.outs.push(zeros(out_len(p)))
+        bench.minds.push([])
+        bench.turns.push(if p.kind == .Attention { compass(p.deep / p.size_wide / 2, p.wide) } else { Compass { cos: [], sin: [] } })
+        if learns { bench.errors.push(zeros(out_len(p))) }
+        if p.kind == .Conv { most = std.num.max(most, p.out_high * p.out_wide * p.size_high * p.size_wide * p.deep) }
+    }
+    bench.seen = zeros(most)
+    if learns {
+        bench.back = zeros(most)
+        bench.slope = zeros(model.weights.len())
+    }
+    bench
+}
+
+/// Lays out what the window sees at each stop, one row per stop. Beyond the edge it sees zeros.
+priv fn gather(p: Part, x: [f32], mut seen: [f32]) {
+    let row = p.size_wide * p.deep
+    let up = p.size_high / 2
+    let left = p.size_wide / 2
+    let to: u64 = 0
+    for y in 0..p.out_high {
+        for z in 0..p.out_wide {
+            for k in 0..p.size_high {
+                let from_y = y * p.step_high + k
+                let from_x = z * p.step_wide
+                if from_y < up || from_y - up >= p.high {
+                    clear(mut seen[to..to + row])
+                } else if from_x >= left && from_x - left + p.size_wide <= p.wide {
+                    let from = ((from_y - up) * p.wide + from_x - left) * p.deep
+                    copy(mut seen[to..to + row], x[from..from + row])
+                } else {
+                    for i in 0..p.size_wide {
+                        let inside = from_x + i >= left && from_x + i - left < p.wide
+                        for d in 0..p.deep {
+                            seen[to + i * p.deep + d] = if inside { x[((from_y - up) * p.wide + from_x + i - left) * p.deep + d] } else { 0.0 }
+                        }
+                    }
+                }
+                to += row
+            }
+        }
+    }
+}
+
+/// `gather` backwards: adds what each window passes back to the numbers it saw.
+priv fn spread(p: Part, back: [f32], mut below: [f32]) {
+    let row = p.size_wide * p.deep
+    let up = p.size_high / 2
+    let left = p.size_wide / 2
+    let from: u64 = 0
+    for y in 0..p.out_high {
+        for z in 0..p.out_wide {
+            for k in 0..p.size_high {
+                let to_y = y * p.step_high + k
+                let to_x = z * p.step_wide
+                if to_y >= up && to_y - up < p.high {
+                    if to_x >= left && to_x - left + p.size_wide <= p.wide {
+                        let to = ((to_y - up) * p.wide + to_x - left) * p.deep
+                        add(mut below[to..to + row], back[from..from + row])
+                    } else {
+                        for i in 0..p.size_wide {
+                            if to_x + i < left || to_x + i - left >= p.wide { continue }
+                            for d in 0..p.deep { below[((to_y - up) * p.wide + to_x + i - left) * p.deep + d] += back[from + i * p.deep + d] }
+                        }
+                    }
+                }
+                from += row
+            }
+        }
+    }
+}
+
+/// Runs one layer. `luck` decides what `Drop` silences, and 0 silences nothing.
+priv fn run_part(p: Part, weights: [f32], x: [f32], mut out: [f32], mut seen: [f32], luck: u64) {
+    match p.kind {
+        .Conv => {
+            let n = p.size_high * p.size_wide * p.deep
+            let stops = p.out_high * p.out_wide
+            let bias = p.at + n * p.out_deep
+            gather(p, x, mut seen[0..stops * n])
+            times(weights[p.at..bias], n, seen[0..stops * n], mut out, stops)
+            for s in 0..stops { add(mut out[s * p.out_deep..(s + 1) * p.out_deep], weights[bias..bias + p.out_deep]) }
+        }
+        .Dense => {
+            let bias = p.at + x.len() * p.out_deep
+            times(weights[p.at..bias], x.len(), x, mut out, 1)
+            add(mut out, weights[bias..bias + p.out_deep])
+        }
+        .Relu => {
+            copy(mut out, x)
+            rectify(mut out)
+        }
+        .Pool => {
+            let deep = p.deep
+            for y in 0..p.out_high { for z in 0..p.out_wide {
+                let to = (y * p.out_wide + z) * deep
+                let from = (y * p.size_high * p.wide + z * p.size_wide) * deep
+                copy(mut out[to..to + deep], x[from..from + deep])
+                for i in 0..p.size_high { for j in 0..p.size_wide {
+                    let at = from + (i * p.wide + j) * deep
+                    keep_larger(mut out[to..to + deep], x[at..at + deep])
+                } }
+            } }
+        }
+        .Average => {
+            clear(mut out)
+            for s in 0..p.high * p.wide { add(mut out, x[s * p.deep..(s + 1) * p.deep]) }
+            scale(mut out, 1.0 / (p.high * p.wide).to_f32())
+        }
+        .Drop => {
+            copy(mut out, x)
+            if luck > 0 { silence(mut out, p.chance, luck) }
+        }
+        .Norm => {
+            let team = team_of(p.deep)
+            for g in 0..p.deep / team {
+                let (mean, shrink) = evenness(x, p.deep, g * team, team)
+                let from = g * team
+                while from < x.len() {
+                    for d in 0..team {
+                        let c = g * team + d
+                        out[from + d] = (x[from + d] - mean) * shrink * weights[p.at + c] + weights[p.at + p.deep + c]
+                    }
+                    from += p.deep
+                }
+            }
+        }
+        .Skip => copy(mut out, x),
+        // Keeps what it saw for the way back, see `run_some`.
+        .Attention => {}
+        .Embed | .Rms | .Linear | .Swiglu => run_sequence(p, weights, x, mut out),
+        .Batch => {
+            let usual = weights[p.at + 2 * p.deep..p.at + 4 * p.deep]
+            let shrink: Vec<f32> = []
+            for d in 0..p.deep { shrink.push((1.0 / std.f64.sqrt(usual[p.deep + d].to_f64() + 0.00001)).to_f32()) }
+            even_out(x, mut out, usual[0..p.deep], shrink, weights[p.at..p.at + 2 * p.deep])
+        }
+    }
+}
+
+/// The average of `team` channels from `first` on, and what to multiply by to get a spread of 1.
+priv fn evenness(x: [f32], deep: u64, first: u64, team: u64) -> (f32, f32) {
+    let n = (x.len() / deep * team).to_f64()
+    let sum: f64 = 0.0
+    let at = first
+    while at < x.len() {
+        for d in 0..team { sum += x[at + d].to_f64() }
+        at += deep
+    }
+    let mean = (sum / n).to_f32()
+    let wide: f64 = 0.0
+    at = first
+    while at < x.len() {
+        for d in 0..team { wide += ((x[at + d] - mean) * (x[at + d] - mean)).to_f64() }
+        at += deep
+    }
+    (mean, (1.0 / std.f64.sqrt(wide / n + 0.00001)).to_f32())
+}
+
+priv fn changes(how: Course) -> bool { how.flip || how.shift > 0 || how.zoom > 0.0 || how.colour > 0.0 || how.mix > 0.0 }
+
+/// Shows an example mirrored, moved, zoomed or recoloured, by chance.
+priv fn vary(from: [f32], mut to: [f32], model: Model, how: Course, luck: u64) {
+    let row = luck + CHANCES - 1
+    let deep = model.deep
+    let mirror = how.flip && unit(row, 2).to_f32() < 0.5
+    if how.zoom > 0.0 {
+        let area = how.zoom + (1.0 - how.zoom) * unit(row, 3).to_f32()
+        let ratio = std.f32.exp((unit(row, 4).to_f32() * 2.0 - 1.0) * 0.28768207)
+        let h = if model.high == 1 { 1.0 } else { std.num.min(std.f32.sqrt(area / ratio), 1.0) }
+        let w = if model.high == 1 { area } else { std.num.min(std.f32.sqrt(area * ratio), 1.0) }
+        let top = unit(row, 5).to_f32() * (1.0 - h) * model.high.to_f32()
+        let left = unit(row, 6).to_f32() * (1.0 - w) * model.wide.to_f32()
+        for y in 0..model.high { for z in 0..model.wide {
+            let (y0, y1, fy) = between(top + (y.to_f32() + 0.5) * h - 0.5, model.high)
+            let (z0, z1, fz) = between(left + ((if mirror { model.wide - 1 - z } else { z }).to_f32() + 0.5) * w - 0.5, model.wide)
+            for d in 0..deep {
+                let up = from[(y0 * model.wide + z0) * deep + d] * (1.0 - fz) + from[(y0 * model.wide + z1) * deep + d] * fz
+                let down = from[(y1 * model.wide + z0) * deep + d] * (1.0 - fz) + from[(y1 * model.wide + z1) * deep + d] * fz
+                to[(y * model.wide + z) * deep + d] = up * (1.0 - fy) + down * fy
+            }
+        } }
+    } else {
+        let moves = (how.shift * 2 + 1).to_f32()
+        let down = if how.shift > 0 { (unit(row, 0).to_f32() * moves).to_u64() } else { 0 }
+        let right = if how.shift > 0 { (unit(row, 1).to_f32() * moves).to_u64() } else { 0 }
+        for y in 0..model.high { for z in 0..model.wide {
+            let to_at = (y * model.wide + z) * deep
+            let fy = y + down
+            let fz = z + right
+            if fy < how.shift || fy - how.shift >= model.high || fz < how.shift || fz - how.shift >= model.wide {
+                clear(mut to[to_at..to_at + deep])
+            } else {
+                let column = if mirror { model.wide - 1 - (fz - how.shift) } else { fz - how.shift }
+                let at = ((fy - how.shift) * model.wide + column) * deep
+                copy(mut to[to_at..to_at + deep], from[at..at + deep])
+            }
+        } }
+    }
+    if how.colour > 0.0 {
+        let strong = 1.0 + (unit(row, 7).to_f32() * 2.0 - 1.0) * how.colour
+        let contrast = 1.0 + (unit(row, 8).to_f32() * 2.0 - 1.0) * how.colour
+        let bright = (unit(row, 9).to_f32() * 2.0 - 1.0) * how.colour * 1.5
+        for s in 0..model.high * model.wide {
+            let grey: f32 = 0.0
+            for d in 0..deep { grey += to[s * deep + d] }
+            grey = grey / deep.to_f32()
+            for d in 0..deep { to[s * deep + d] = (grey + (to[s * deep + d] - grey) * strong) * contrast + bright }
+        }
+    }
+}
+
+/// The two neighbours of a spot between pixels, and how close it is to the second.
+priv fn between(at: f32, size: u64) -> (u64, u64, f32) {
+    let v = std.num.min(std.num.max(at, 0.0), (size - 1).to_f32())
+    let low = v.to_u64()
+    (low, std.num.min(low + 1, size - 1), v - low.to_f32())
+}
+
+/// The patch that comes from another example: from and to which row and column. Empty most of the time.
+@derive(Copy)
+priv struct Patch { top: u64, end: u64, left: u64, right: u64, own: f32 }
+
+priv fn patch_of(model: Model, how: Course, luck: u64) -> Patch {
+    let row = luck + CHANCES - 1
+    if how.mix <= 0.0 || unit(row, 10).to_f32() >= how.mix { return Patch { top: 0, end: 0, left: 0, right: 0, own: 1.0 } }
+    let side = std.f32.sqrt(unit(row, 11).to_f32())
+    let (top, end) = if model.high == 1 { (0u64, 1u64) } else { stretch(side, unit(row, 12).to_f32(), model.high) }
+    let (left, right) = stretch(side, unit(row, 13).to_f32(), model.wide)
+    Patch { top, end, left, right, own: 1.0 - ((end - top) * (right - left)).to_f32() / (model.high * model.wide).to_f32() }
+}
+
+priv fn stretch(side: f32, at: f32, size: u64) -> (u64, u64) {
+    let half = (side * size.to_f32() * 0.5).to_u64()
+    let middle = (at * size.to_f32()).to_u64()
+    (if middle > half { middle - half } else { 0 }, std.num.min(middle + half, size))
+}
+
+/// Example `s` of a batch the way training shows it.
+priv fn show(inputs: [f32], batch: [u64], s: u64, mut to: [f32], model: Model, how: Course, first: u64) {
+    let width = model.high * model.wide * model.deep
+    let from = inputs[batch[s] * width..(batch[s] + 1) * width]
+    if !changes(how) { return copy(mut to, from) }
+    vary(from, mut to, model, how, first + s * CHANCES)
+    let patch = patch_of(model, how, first + s * CHANCES)
+    if patch.own >= 1.0 { return }
+    let other = (s + 1) % batch.len()
+    let there = zeros(width)
+    vary(inputs[batch[other] * width..(batch[other] + 1) * width], mut there, model, how, first + other * CHANCES)
+    for y in patch.top..patch.end {
+        let at = (y * model.wide + patch.left) * model.deep
+        let to_end = (y * model.wide + patch.right) * model.deep
+        copy(mut to[at..to_end], there[at..to_end])
+    }
+}
+
+/// Zeroes numbers by chance and makes up for it in the rest.
+priv fn silence(mut v: [f32], chance: f32, luck: u64) {
+    let more = 1.0 / (1.0 - chance)
+    for i in 0..v.len() { v[i] = if unit(luck, i).to_f32() < chance { 0.0 } else { v[i] * more } }
+}
+
+priv fn run_model(model: Model, input: [f32], mut bench: Bench, luck: u64) { run_some(model, input, mut bench, luck, 0, model.parts.len()) }
+
+/// Runs the layers `from`..`to` on what the ones before left behind.
+priv fn run_some(model: Model, input: [f32], mut bench: Bench, luck: u64, from: u64, to: u64) {
+    for l in from..to {
+        let out = std.mem.take(mut bench.outs[l])
+        run_part(model.parts[l], model.weights, if l == 0 { input } else { bench.outs[l - 1].view_of() }, mut out, mut bench.seen, if luck == 0 { 0 } else { luck + l })
+        if model.parts[l].kind == .Skip { add(mut out, bench.outs[model.parts[l].at]) }
+        if model.parts[l].kind == .Attention {
+            let minds = run_attention(model.parts[l], model.weights, if l == 0 { input } else { bench.outs[l - 1].view_of() }, mut out, bench.turns[l])
+            bench.minds[l] = move minds
+        }
+        bench.outs[l] = move out
+    }
+}
+
+/// Passes the error of the last layer back through all of them and adds up how much each weight caused.
+priv fn blame_model(model: Model, input: [f32], mut bench: Bench, luck: u64) { blame_some(model, input, mut bench, luck, 0, model.parts.len()) }
+
+/// Passes the blame back through the layers `from`..`to`.
+priv fn blame_some(model: Model, input: [f32], mut bench: Bench, luck: u64, from: u64, to: u64) {
+    let l = to
+    while l > from {
+        l -= 1
+        let p = model.parts[l]
+        let error = std.mem.take(mut bench.errors[l])
+        let below = if l > 0 { std.mem.take(mut bench.errors[l - 1]) } else { zeros(0) }
+        let x = if l == 0 { input } else { bench.outs[l - 1].view_of() }
+        if l > 0 { clear(mut below) }
+        match p.kind {
+            .Conv => {
+                let n = p.size_high * p.size_wide * p.deep
+                let stops = p.out_high * p.out_wide
+                let bias = p.at + n * p.out_deep
+                gather(p, x, mut bench.seen[0..stops * n])
+                blame_weights(n, bench.seen[0..stops * n], error, stops, mut bench.slope[p.at..bias])
+                for s in 0..stops { add(mut bench.slope[bias..bias + p.out_deep], error[s * p.out_deep..(s + 1) * p.out_deep]) }
+                if l > 0 {
+                    blame_inputs(model.weights[p.at..bias], n, error, stops, mut bench.back[0..stops * n])
+                    spread(p, bench.back[0..stops * n], mut below)
+                }
+            }
+            .Dense => {
+                let bias = p.at + x.len() * p.out_deep
+                blame_weights(x.len(), x, error, 1, mut bench.slope[p.at..bias])
+                add(mut bench.slope[bias..bias + p.out_deep], error)
+                if l > 0 { blame_inputs(model.weights[p.at..bias], x.len(), error, 1, mut below) }
+            }
+            .Relu => if l > 0 {
+                copy(mut below, error)
+                keep_where_positive(mut below, x)
+            }
+            .Pool => if l > 0 {
+                // Only the number that was kept gets the blame. On a tie, the first one does.
+                let deep = p.deep
+                for y in 0..p.out_high { for z in 0..p.out_wide {
+                    let to = (y * p.out_wide + z) * deep
+                    let from = (y * p.size_high * p.wide + z * p.size_wide) * deep
+                    for i in 0..p.size_high { for j in 0..p.size_wide {
+                        let at = from + (i * p.wide + j) * deep
+                        hand_over(mut below[at..at + deep], mut error[to..to + deep], x[at..at + deep], bench.outs[l][to..to + deep])
+                    } }
+                } }
+            }
+            .Average => if l > 0 {
+                let spots = p.high * p.wide
+                for s in 0..spots { add_scaled(mut below[s * p.deep..(s + 1) * p.deep], error, 1.0 / spots.to_f32()) }
+            }
+            .Drop => if l > 0 {
+                copy(mut below, error)
+                if luck > 0 { silence(mut below, p.chance, luck + l) }
+            }
+            .Norm => {
+                let team = team_of(p.deep)
+                for g in 0..p.deep / team {
+                    let first = g * team
+                    let (mean, shrink) = evenness(x, p.deep, first, team)
+                    let sum: f64 = 0.0
+                    let along: f64 = 0.0
+                    let at = first
+                    while at < x.len() {
+                        for d in 0..team {
+                            let even = (x[at + d] - mean) * shrink
+                            bench.slope[p.at + first + d] += error[at + d] * even
+                            bench.slope[p.at + p.deep + first + d] += error[at + d]
+                            sum += (error[at + d] * model.weights[p.at + first + d]).to_f64()
+                            along += (error[at + d] * model.weights[p.at + first + d] * even).to_f64()
+                        }
+                        at += p.deep
+                    }
+                    if l > 0 {
+                        let n = (x.len() / p.deep * team).to_f64()
+                        let a = (sum / n).to_f32()
+                        let c = (along / n).to_f32()
+                        at = first
+                        while at < x.len() {
+                            for d in 0..team { below[at + d] = (error[at + d] * model.weights[p.at + first + d] - a - (x[at + d] - mean) * shrink * c) * shrink }
+                            at += p.deep
+                        }
+                    }
+                }
+            }
+            .Skip => copy(mut below, error),
+            // Needs the whole batch, see `work_together`.
+            .Batch => {}
+            .Attention => blame_attention(p, model.weights, x, error, bench.minds[l], bench.turns[l], mut bench.slope, mut below, l > 0)
+            .Embed | .Rms | .Linear | .Swiglu => blame_sequence(p, model.weights, x, error, mut bench.slope, mut below, l > 0)
+        }
+        add_skipped(model, mut below, bench, l)
+        if l > 0 { bench.errors[l - 1] = move below }
+        bench.errors[l] = move error
+    }
+}
+
+/// Whoever was added further up gets that blame too.
+priv fn add_skipped(model: Model, mut below: [f32], bench: Bench, l: u64) {
+    if l == 0 { return }
+    for k in l + 1..model.parts.len() { if model.parts[k].kind == .Skip && model.parts[k].at + 1 == l { add(mut below, bench.errors[k]) } }
+}
+
+/// Trains on examples with labels: which digit, which word, which thing in the photo. The last layer needs
+/// one output per label. Uses all CPU cores and returns the average loss of each epoch. Lower is better.
+pub fn Model.train(mut model: Model, data: Dataset, how: Course) -> Vec<f64> needs { std.tasks.Tasks }
+    requires data.width == model.high * model.wide * model.deep && data.len() > 0 && how.batch > 0 {
+    // Labels count from 0.
+    for label in data.labels { assert label < model.outputs() }
+    study(mut model, data.inputs, data.labels, [], how)
+}
+
+/// Trains to predict numbers instead of labels. `inputs` holds the examples back to back, and `wanted` holds
+/// what should come out for each. The loss is the average squared miss.
+pub fn Model.fit(mut model: Model, inputs: [f32], wanted: [f32], how: Course) -> Vec<f64> needs { std.tasks.Tasks }
+    requires wanted.len() > 0 && how.batch > 0 && inputs.len() / (model.high * model.wide * model.deep) == wanted.len() / model.outputs() {
+    study(mut model, inputs, [], wanted, how)
+}
+
+priv fn study(mut model: Model, inputs: [f32], labels: [u64], wanted: [f32], how: Course) -> Vec<f64> needs { std.tasks.Tasks } {
+    for p in model.parts { if p.kind == .Batch { return study_together(mut model, inputs, labels, wanted, how) } }
+    let width = model.high * model.wide * model.deep
+    let count = inputs.len() / width
+    // Each core takes a few examples of every batch.
+    let each = (how.batch + 15) / 16
+    let benches: Vec<Bench> = []
+    for _ in 0..(how.batch + each - 1) / each { benches.push(bench_for(model, true)) }
+    let mean = zeros(model.weights.len())
+    let spread_of = zeros(model.weights.len())
+    let order: Vec<u64> = []
+    for i in 0..count { order.push(i) }
+    let losses: Vec<f64> = []
+    let draws: u64 = 0
+    let step: u64 = 0
+    let steps = how.epochs * ((count + how.batch - 1) / how.batch)
+    let warm = std.num.max(steps / 20, 1)
+    for _ in 0..how.epochs {
+        shuffle(mut order, how.seed + 1, mut draws)
+        let loss: f64 = 0.0
+        let start: u64 = 0
+        while start < count {
+            let end = std.num.min(start + how.batch, count)
+            std.tasks.par_for_chunks_mut(mut benches, 1, { b, mut chunk =>
+                chunk[0].loss = 0.0
+                for s in std.num.min(start + b * each, end)..std.num.min(start + (b + 1) * each, end) {
+                    let i = order[s]
+                    let luck = luck_of(how, step, s - start)
+                    let changed = std.mem.take(mut chunk[0].input)
+                    if changes(how) { show(inputs, order[start..end], s - start, mut changed, model, how, luck_of(how, step, 0)) }
+                    let input = if changes(how) { changed.view_of() } else { inputs[i * width..(i + 1) * width] }
+                    run_model(model, input, mut chunk[0], luck)
+                    if labels.len() > 0 {
+                        judge(mut chunk[0], labels[i], labels[order[start + (s - start + 1) % (end - start)]], patch_of(model, how, luck).own, how.smooth)
+                    } else {
+                        let n = model.outputs()
+                        measure(mut chunk[0], wanted[i * n..(i + 1) * n])
+                    }
+                    blame_model(model, input, mut chunk[0], luck)
+                    chunk[0].input = move changed
+                }
+            })
+            let slope = std.mem.take(mut benches[0].slope)
+            loss += benches[0].loss
+            for b in 1..benches.len() {
+                loss += benches[b].loss
+                add(mut slope, benches[b].slope)
+                clear(mut benches[b].slope)
+            }
+            let pace = pace_at(step, steps, warm)
+            step += 1
+            adamw(mut model.weights, mut mean, mut spread_of, mut slope, 1.0 / (end - start).to_f32(), how.rate * pace, how.decay, step)
+            benches[0].slope = move slope
+            start = end
+        }
+        losses.push(loss / count.to_f64())
+    }
+    losses
+}
+
+/// Speeds up over the first steps, then slows to a tenth along a cosine.
+priv fn pace_at(step: u64, steps: u64, warm: u64) -> f32 {
+    (if step < warm { (step + 1).to_f64() / warm.to_f64() } else { 0.55 + 0.45 * std.f64.cos(step.to_f64() / steps.to_f64() * 3.14159265358979) }).to_f32()
+}
+
+/// The error when the right answer is `label`, or for a mixed example, `own` parts of it and the rest of `other`.
+priv fn judge(mut bench: Bench, label: u64, other: u64, own: f32, smooth: f32) {
+    let last = bench.outs.len() - 1
+    softmax(mut bench.outs[last])
+    let labels = bench.outs[last].len()
+    for i in 0..labels {
+        let goal = ((if i == label { own } else { 0.0 }) + (if i == other { 1.0 - own } else { 0.0 })) * (1.0 - smooth) + smooth / labels.to_f32()
+        if goal > 0.0 { bench.loss -= goal.to_f64() * std.f64.ln(std.num.max(bench.outs[last][i], 0.000000000001).to_f64()) }
+        bench.errors[last][i] = bench.outs[last][i] - goal
+    }
+}
+
+/// The error when these numbers should have come out.
+priv fn measure(mut bench: Bench, wanted: [f32]) {
+    let last = bench.outs.len() - 1
+    let share = 1.0 / wanted.len().to_f32()
+    for i in 0..wanted.len() {
+        let miss = bench.outs[last][i] - wanted[i]
+        bench.loss += (miss * miss * share).to_f64()
+        bench.errors[last][i] = 2.0 * miss * share
+    }
+}
+
+/// What comes out of the last layer: a score per label, or the numbers it predicts.
+pub fn Model.run(model: Model, input: [f32]) -> Vec<f32> requires input.len() == model.high * model.wide * model.deep && model.parts.len() > 0 {
+    let bench = bench_for(model, false)
+    run_model(model, input, mut bench, 0)
+    std.mem.take(mut bench.outs[model.parts.len() - 1])
+}
+
+/// The most likely label.
+pub fn Model.predict(model: Model, input: [f32]) -> u64 {
+    largest(model.run(input))
+}
+
+/// Where the largest number is.
+priv fn largest(scores: [f32]) -> u64 {
+    let best: u64 = 0
+    for i in 0..scores.len() { if scores[i] > scores[best] { best = i } }
+    best
+}
+
+/// The share of `data` the model gets right, from 0 to 1.
+pub fn Model.accuracy(model: Model, data: Dataset) -> f64 {
+    let right: u64 = 0
+    for i in 0..data.len() { if model.predict(data.input(i)) == data.labels[i] { right += 1 } }
+    right.to_f64() / data.len().to_f64()
+}
+
+/// The whole model as text, to keep in a file.
+pub fn Model.save(model: Model) -> str { std.json.encode(model) }
+
+pub fn Model.load(text: str) -> Model fails { std.json.Bad } { std.json.decode<Model>(text)? }

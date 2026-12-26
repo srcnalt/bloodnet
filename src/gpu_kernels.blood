@@ -1,0 +1,391 @@
+/// What runs on the graphics card, in OpenCL C. Everything a net does there is one of these.
+namespace bloodnet
+
+/// The three big ones multiply matrices block by block: a group of 32 or 64 items first copies a small tile of both sides
+/// into its own fast memory, then each item adds up 8 x 8 results. A convolution never gathers its windows first,
+/// it looks the numbers up while filling the tile. A dense layer is a window over a 1 x 1 picture.
+priv const GPU_HEAD: str = "
+#define PART int high, int wide, int deep, int out_high, int out_wide, int out_deep, int size_high, int size_wide, int step_high, int step_wide, int at
+
+"
+
+/// `@L` stands for how many items wide a group is, 4 or 8. Each item is worth 8 output channels.
+priv const GPU_BLOCKS: str = "
+inline void tile@L(local const float *a, local const float *b, int row, int col, float8 *c) {
+    for (int k = 0; k < 16; k++) {
+        float8 x = vload8(0, a + k * 64 + row * 8);
+        float8 y = vload8(0, b + k * @L * 8 + col * 8);
+        c[0] = mad(x.s0, y, c[0]); c[1] = mad(x.s1, y, c[1]); c[2] = mad(x.s2, y, c[2]); c[3] = mad(x.s3, y, c[3]);
+        c[4] = mad(x.s4, y, c[4]); c[5] = mad(x.s5, y, c[5]); c[6] = mad(x.s6, y, c[6]); c[7] = mad(x.s7, y, c[7]);
+    }
+}
+
+/* out[row][o] = bias[o] + sum of weights[o][n] * what the window sees */
+kernel __attribute__((reqd_work_group_size(8, @L, 1)))
+void conv@L(global const float *x, global const float *w, global float *out, PART, int count) {
+    local float a[1024], b[@L * 128];
+    int li = get_local_id(0), lj = get_local_id(1), id = lj * 8 + li;
+    int row0 = get_group_id(0) * 64, col0 = get_group_id(1) * @L * 8;
+    int stops = out_high * out_wide, rows = count * stops, n = size_high * size_wide * deep;
+    int up = size_high / 2, left = size_wide / 2;
+    float8 c[8] = {0};
+    /* Each item fetches two rows of the first side and one column of the second. */
+    int base[8 / @L], py[8 / @L], px[8 / @L];
+    for (int i = 0; i < 8 / @L; i++) {
+        int r = row0 + id * (8 / @L) + i, s = r % stops;
+        base[i] = r < rows ? r / stops * high * wide * deep : -1;
+        py[i] = s / out_wide * step_high - up; px[i] = s % out_wide * step_wide - left;
+    }
+    int o = col0 + id;
+    for (int cell = 0; cell < size_high * size_wide; cell++) {
+        int ky = cell / size_wide, kx = cell % size_wide, from[8 / @L];
+        for (int i = 0; i < 8 / @L; i++) {
+            int y = py[i] + ky, z = px[i] + kx;
+            from[i] = base[i] >= 0 && y >= 0 && y < high && z >= 0 && z < wide ? base[i] + (y * wide + z) * deep : -1;
+        }
+        for (int d = 0; d < deep; d += 16) {
+            for (int i = 0; i < 8 / @L; i++) for (int k = 0; k < 16; k++)
+                a[k * 64 + id * (8 / @L) + i] = from[i] >= 0 && d + k < deep ? x[from[i] + d + k] : 0.0f;
+            for (int k = 0; k < 16; k++) b[k * @L * 8 + id] = o < out_deep && d + k < deep ? w[at + o * n + cell * deep + d + k] : 0.0f;
+            barrier(CLK_LOCAL_MEM_FENCE);
+            tile@L(a, b, li, lj, c);
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+    }
+    int bias = at + n * out_deep;
+    for (int i = 0; i < 8; i++) {
+        int r = row0 + li * 8 + i;
+        if (r >= rows) break;
+        float v[8]; vstore8(c[i], 0, v);
+        for (int j = 0; j < 8; j++) { int m = col0 + lj * 8 + j; if (m < out_deep) out[r * out_deep + m] = v[j] + w[bias + m]; }
+    }
+}
+
+/* below[pixel][d] = sum of error[stop][o] * weights[o][cell][d] over every window that saw the pixel */
+kernel __attribute__((reqd_work_group_size(8, @L, 1)))
+void conv_back@L(global const float *error, global const float *w, global float *below, PART, int count) {
+    local float a[1024], b[@L * 128];
+    int li = get_local_id(0), lj = get_local_id(1), id = lj * 8 + li;
+    int row0 = get_group_id(0) * 64, col0 = get_group_id(1) * @L * 8;
+    int spots = high * wide, rows = count * spots, n = size_high * size_wide * deep;
+    int up = size_high / 2, left = size_wide / 2;
+    float8 c[8] = {0};
+    int base[8 / @L], py[8 / @L], px[8 / @L];
+    for (int i = 0; i < 8 / @L; i++) {
+        int r = row0 + id * (8 / @L) + i, s = r % spots;
+        base[i] = r < rows ? r / spots * out_high * out_wide * out_deep : -1;
+        py[i] = s / wide + up; px[i] = s % wide + left;
+    }
+    int d = col0 + id;
+    for (int cell = 0; cell < size_high * size_wide; cell++) {
+        int ky = cell / size_wide, kx = cell % size_wide, from[8 / @L];
+        for (int i = 0; i < 8 / @L; i++) {
+            int y = py[i] - ky, z = px[i] - kx;
+            from[i] = base[i] >= 0 && y >= 0 && z >= 0 && y % step_high == 0 && z % step_wide == 0 && y / step_high < out_high && z / step_wide < out_wide
+                ? base[i] + (y / step_high * out_wide + z / step_wide) * out_deep : -1;
+        }
+        for (int o = 0; o < out_deep; o += 16) {
+            for (int i = 0; i < 8 / @L; i++) for (int k = 0; k < 16; k++)
+                a[k * 64 + id * (8 / @L) + i] = from[i] >= 0 && o + k < out_deep ? error[from[i] + o + k] : 0.0f;
+            for (int k = 0; k < 16; k++) b[k * @L * 8 + id] = d < deep && o + k < out_deep ? w[at + (o + k) * n + cell * deep + d] : 0.0f;
+            barrier(CLK_LOCAL_MEM_FENCE);
+            tile@L(a, b, li, lj, c);
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+    }
+    for (int i = 0; i < 8; i++) {
+        int r = row0 + li * 8 + i;
+        if (r >= rows) break;
+        float v[8]; vstore8(c[i], 0, v);
+        for (int j = 0; j < 8; j++) { int m = col0 + lj * 8 + j; if (m < deep) below[r * deep + m] = v[j]; }
+    }
+}
+
+/* Every share of the rows adds up its own piece[share][o][n], with the biases after them. A tile holds 64 inputs of
+   the window, whichever cells they're in, and the bias counts as one more input that is always 1. */
+kernel __attribute__((reqd_work_group_size(8, @L, 1)))
+void conv_slope@L(global const float *x, global const float *error, global float *piece, PART, int count, int shares) {
+    local float a[1024], b[@L * 128];
+    int li = get_local_id(0), lj = get_local_id(1), id = lj * 8 + li;
+    int n = size_high * size_wide * deep, n0 = get_group_id(0) * 64, o0 = get_group_id(1) * @L * 8, share = get_group_id(2);
+    int stops = out_high * out_wide, rows = count * stops;
+    int many = (rows + shares - 1) / shares, first = share * many, last = min(first + many, rows);
+    int up = size_high / 2, left = size_wide / 2;
+    /* The items that share a row fetch the same number of inputs each, and 16 errors. */
+    int turn = id / (@L / 2), side = id % (@L / 2), wide_ = 128 / @L, dy[16 / @L], dx[16 / @L], off[16 / @L];
+    for (int q = 0; q < 16 / @L; q++) { int f = n0 + side * wide_ + q * 8, cell = f / deep; dy[q] = cell / size_wide - up; dx[q] = cell % size_wide - left; off[q] = f % deep; }
+    float8 c[8] = {0};
+    for (int r0 = first; r0 < last; r0 += 16) {
+        int r = r0 + turn, b0 = r / stops, s = r % stops, y0 = s / out_wide * step_high, z0 = s % out_wide * step_wide;
+        bool in = r < last;
+        for (int q = 0; q < 16 / @L; q++) {
+            int f = n0 + side * wide_ + q * 8, to = turn * 64 + side * wide_ + q * 8, y = y0 + dy[q], z = z0 + dx[q];
+            if (off[q] + 8 <= deep && f + 8 <= n) {
+                bool sees = in && y >= 0 && y < high && z >= 0 && z < wide;
+                vstore8(sees ? vload8(0, x + ((b0 * high + y) * wide + z) * deep + off[q]) : (float8)(0.0f), 0, a + to);
+            } else for (int i = 0; i < 8; i++) {
+                int cell = (f + i) / deep, d = (f + i) % deep;
+                int yy = y0 + cell / size_wide - up, zz = z0 + cell % size_wide - left;
+                bool sees = in && f + i < n && yy >= 0 && yy < high && zz >= 0 && zz < wide;
+                a[to + i] = in && f + i == n ? 1.0f : sees ? x[((b0 * high + yy) * wide + zz) * deep + d] : 0.0f;
+            }
+        }
+        for (int j = side * 16; j < side * 16 + 16; j++) b[turn * @L * 8 + j] = in && o0 + j < out_deep ? error[r * out_deep + o0 + j] : 0.0f;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        tile@L(a, b, li, lj, c);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    int long_ = (n + 1) * out_deep;
+    for (int i = 0; i < 8; i++) {
+        float v[8]; vstore8(c[i], 0, v);
+        int f = n0 + li * 8 + i;
+        for (int j = 0; j < 8 && f <= n; j++) {
+            int o = o0 + lj * 8 + j;
+            if (o < out_deep) piece[share * long_ + (f == n ? n * out_deep + o : o * n + f)] = v[j];
+        }
+    }
+}
+
+"
+
+priv const GPU_LAYERS: str = "
+/* Adds the shares together. */
+kernel void gather(global const float *piece, global float *slope, int at, int long_, int shares) {
+    int i = get_global_id(0);
+    if (i >= long_) return;
+    float sum = 0.0f;
+    for (int s = 0; s < shares; s++) sum += piece[s * long_ + i];
+    slope[at + i] = sum;
+}
+
+/* The same random numbers as on the CPU: number k of the row that luck picks, from 0 to 1. */
+inline float chance_of(ulong luck, ulong k) {
+    ulong z = luck + (k + 1UL) * 11400714819323198485UL;
+    z = (z ^ (z >> 30)) * 13787848793156543929UL;
+    z = (z ^ (z >> 27)) * 10723151780598845931UL;
+    z = z ^ (z >> 31);
+    /* One rounding from the exact fraction, as on the processor, without needing 64-bit numbers. */
+    return convert_float_rte(z >> 11) * 0x1p-53f;
+}
+#define LUCK(b) ((((ulong)(uint)luck_high << 32) | (uint)luck_low) + (ulong)(b) * 4096UL)
+
+/* The two neighbours of a spot between pixels, and how close it is to the second. */
+inline float between(float at, int size, int *low, int *high_) {
+    float v = clamp(at, 0.0f, (float)(size - 1));
+    *low = (int)v; *high_ = min(*low + 1, size - 1);
+    return v - *low;
+}
+
+/* The patch that comes from another example: from and to which row and column. Returns how much stays its own. */
+inline float patch_of(ulong row, float mix_, int high, int wide, int4 *patch) {
+    *patch = (int4)(0);
+    if (mix_ <= 0.0f || chance_of(row, 10) >= mix_) return 1.0f;
+    float side = sqrt(chance_of(row, 11));
+    int h = (int)(side * high * 0.5f), w = (int)(side * wide * 0.5f), y = (int)(chance_of(row, 12) * high), z = (int)(chance_of(row, 13) * wide);
+    *patch = high == 1 ? (int4)(0, 1, max(z - w, 0), min(z + w, wide)) : (int4)(max(y - h, 0), min(y + h, high), max(z - w, 0), min(z + w, wide));
+    return 1.0f - (float)((patch->s1 - patch->s0) * (patch->s3 - patch->s2)) / (float)(high * wide);
+}
+
+/* Copies the chosen examples into the batch, some mirrored, moved, zoomed, recoloured or with a patch of the next one. */
+kernel void pick(global const float *data, global const int *order, global float *x, int high, int wide, int deep, int start, int many, int flip, int shift, int luck_low, int luck_high, float zoom, float colour, float mix_) {
+    int spot = get_global_id(0), b = get_global_id(1), who = b, y = spot / wide, z = spot % wide;
+    ulong row = LUCK(b) + 4095UL;
+    int4 patch;
+    if (patch_of(row, mix_, high, wide, &patch) < 1.0f && y >= patch.s0 && y < patch.s1 && z >= patch.s2 && z < patch.s3) { who = (b + 1) % many; row = LUCK(who) + 4095UL; }
+    bool mirror = flip && chance_of(row, 2) < 0.5f;
+    global const float *from = data + (ulong)order[start + who] * high * wide * deep;
+    global float *to = x + (b * high * wide + spot) * deep;
+    if (zoom > 0.0f) {
+        float area = zoom + (1.0f - zoom) * chance_of(row, 3), ratio = exp((chance_of(row, 4) * 2.0f - 1.0f) * 0.28768207f);
+        float h = high == 1 ? 1.0f : fmin(sqrt(area / ratio), 1.0f), w = high == 1 ? area : fmin(sqrt(area * ratio), 1.0f);
+        int y0, y1, z0, z1;
+        float fy = between(chance_of(row, 5) * (1.0f - h) * high + (y + 0.5f) * h - 0.5f, high, &y0, &y1);
+        float fz = between(chance_of(row, 6) * (1.0f - w) * wide + ((mirror ? wide - 1 - z : z) + 0.5f) * w - 0.5f, wide, &z0, &z1);
+        for (int d = 0; d < deep; d++) {
+            float up = from[(y0 * wide + z0) * deep + d] * (1.0f - fz) + from[(y0 * wide + z1) * deep + d] * fz;
+            float down = from[(y1 * wide + z0) * deep + d] * (1.0f - fz) + from[(y1 * wide + z1) * deep + d] * fz;
+            to[d] = up * (1.0f - fy) + down * fy;
+        }
+    } else {
+        int move = 2 * shift + 1;
+        if (shift > 0) { y += (int)(chance_of(row, 0) * move) - shift; z += (int)(chance_of(row, 1) * move) - shift; }
+        if (mirror) z = wide - 1 - z;
+        bool in = y >= 0 && y < high && z >= 0 && z < wide;
+        for (int d = 0; d < deep; d++) to[d] = in ? from[(y * wide + z) * deep + d] : 0.0f;
+    }
+    if (colour > 0.0f) {
+        float strong = 1.0f + (chance_of(row, 7) * 2.0f - 1.0f) * colour, contrast = 1.0f + (chance_of(row, 8) * 2.0f - 1.0f) * colour, bright = (chance_of(row, 9) * 2.0f - 1.0f) * colour * 1.5f, grey = 0.0f;
+        for (int d = 0; d < deep; d++) grey += to[d];
+        grey /= deep;
+        for (int d = 0; d < deep; d++) to[d] = (grey + (to[d] - grey) * strong) * contrast + bright;
+    }
+}
+
+kernel void relu(global const float *x, global float *out) { int i = get_global_id(0); out[i] = fmax(x[i], 0.0f); }
+kernel void relu_back(global const float *error, global const float *x, global float *below) { int i = get_global_id(0); below[i] = x[i] > 0.0f ? error[i] : 0.0f; }
+kernel void plus(global const float *a, global const float *b, global float *out) { int i = get_global_id(0); out[i] = a[i] + b[i]; }
+kernel void same(global const float *a, global float *out) { int i = get_global_id(0); out[i] = a[i]; }
+
+kernel void pool(global const float *x, global float *out, PART, int count) {
+    int d = get_global_id(0), s = get_global_id(1), b = get_global_id(2);
+    int y = s / out_wide * size_high, z = s % out_wide * size_wide;
+    float best = -INFINITY;
+    for (int i = 0; i < size_high; i++) for (int j = 0; j < size_wide; j++) best = fmax(best, x[((b * high + y + i) * wide + z + j) * deep + d]);
+    out[(b * out_high * out_wide + s) * deep + d] = best;
+}
+
+/* Only the number that was kept gets the blame. On a tie, the first one does. */
+kernel void pool_back(global const float *error, global const float *x, global const float *out, global float *below, PART, int count) {
+    int d = get_global_id(0), s = get_global_id(1), b = get_global_id(2);
+    int y = s / wide, z = s % wide, oy = y / size_high, oz = z / size_wide, me = ((b * high + y) * wide + z) * deep + d;
+    if (oy >= out_high || oz >= out_wide) { below[me] = 0.0f; return; }
+    int up = ((b * out_high + oy) * out_wide + oz) * deep + d;
+    bool won = x[me] == out[up];
+    for (int k = 0; won && k < (y - oy * size_high) * size_wide + z - oz * size_wide; k++)
+        if (x[((b * high + oy * size_high + k / size_wide) * wide + oz * size_wide + k % size_wide) * deep + d] == out[up]) won = false;
+    below[me] = won ? error[up] : 0.0f;
+}
+
+kernel void average(global const float *x, global float *out, int spots, int deep) {
+    int d = get_global_id(0), b = get_global_id(1);
+    float sum = 0.0f;
+    for (int s = 0; s < spots; s++) sum += x[(b * spots + s) * deep + d];
+    out[b * deep + d] = sum / spots;
+}
+kernel void average_back(global const float *error, global float *below, int spots, int deep) {
+    int d = get_global_id(0), s = get_global_id(1), b = get_global_id(2);
+    below[(b * spots + s) * deep + d] = error[b * deep + d] / spots;
+}
+
+/* Used both ways: what is silenced going up gets no blame coming down. */
+kernel void drop(global const float *x, global float *out, int long_, int luck_low, int luck_high, float chance) {
+    int i = get_global_id(0), b = get_global_id(1), at = b * long_ + i;
+    out[at] = chance_of(LUCK(b), i) < chance ? 0.0f : x[at] * (1.0f / (1.0f - chance));
+}
+
+/* Adds up what 256 items hold. All of them get the answer. */
+inline float together(local float *v, float mine) {
+    int id = get_local_id(0);
+    v[id] = mine;
+    for (int half_ = 128; half_ > 0; half_ /= 2) {
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (id < half_) v[id] += v[id + half_];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float sum = v[0];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    return sum;
+}
+
+/* A group evens out one team of channels of one example. Each item takes one channel and every 16th spot. */
+kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void norm(global const float *x, global const float *w, global float *out, global float *stats, int spots, int deep, int team, int at) {
+    local float v[256];
+    int b = get_group_id(0), g = get_group_id(1), id = get_local_id(0), d = id % 16, turn = id / 16, from = b * spots * deep + g * team + d;
+    if (d >= team) turn = spots;
+    float sum = 0.0f;
+    for (int s = turn; s < spots; s += 16) sum += x[from + s * deep];
+    float mean = together(v, sum) / (spots * team);
+    sum = 0.0f;
+    for (int s = turn; s < spots; s += 16) { float c = x[from + s * deep] - mean; sum += c * c; }
+    float shrink = 1.0f / sqrt(together(v, sum) / (spots * team) + 0.00001f);
+    float gain = d < team ? w[at + g * team + d] : 0.0f, bias = d < team ? w[at + deep + g * team + d] : 0.0f;
+    for (int s = turn; s < spots; s += 16) out[from + s * deep] = (x[from + s * deep] - mean) * shrink * gain + bias;
+    if (id == 0) { int t = (b * (deep / team) + g) * 2; stats[t] = mean; stats[t + 1] = shrink; }
+}
+
+kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void norm_back(global const float *error, global const float *x, global const float *w, global const float *stats, global float *below, global float *piece, int spots, int deep, int team, int at) {
+    local float v[256], gains[256], biases[256];
+    int b = get_group_id(0), g = get_group_id(1), id = get_local_id(0), d = id % 16, turn = id / 16, t = (b * (deep / team) + g) * 2;
+    int from = b * spots * deep + g * team + d;
+    if (d >= team) turn = spots;
+    float mean = stats[t], shrink = stats[t + 1], gain = 0.0f, bias = 0.0f, by = d < team ? w[at + g * team + d] : 0.0f;
+    for (int s = turn; s < spots; s += 16) { float e = error[from + s * deep]; gain += e * (x[from + s * deep] - mean) * shrink; bias += e; }
+    gains[id] = gain; biases[id] = bias;
+    float a = together(v, bias * by) / (spots * team), c = together(v, gain * by) / (spots * team);
+    for (int s = turn; s < spots; s += 16)
+        below[from + s * deep] = (error[from + s * deep] * by - a - (x[from + s * deep] - mean) * shrink * c) * shrink;
+    if (id < team) {
+        gain = 0.0f; bias = 0.0f;
+        for (int i = id; i < 256; i += 16) { gain += gains[i]; bias += biases[i]; }
+        piece[(b * 2) * deep + g * team + id] = gain;
+        piece[(b * 2 + 1) * deep + g * team + id] = bias;
+    }
+}
+
+/* Evening out over a whole batch: every share of the rows adds up its part of each channel, either the numbers
+   themselves or how far they are from the average, squared. */
+kernel void batch_sum(global const float *x, global const float *found, global float *piece, int rows, int deep, int shares, int squared) {
+    int d = get_global_id(0), s = get_global_id(1), many = (rows + shares - 1) / shares, last = min((s + 1) * many, rows);
+    float sum = 0.0f, mean = squared ? found[d] : 0.0f;
+    for (int r = s * many; r < last; r++) { float c = x[r * deep + d] - mean; sum += squared ? c * c : c; }
+    piece[s * deep + d] = sum;
+}
+kernel void batch_total(global const float *piece, global float *found, int rows, int deep, int shares, int squared) {
+    int d = get_global_id(0);
+    float sum = 0.0f;
+    for (int s = 0; s < shares; s++) sum += piece[s * deep + d];
+    found[squared ? deep + d : d] = sum / rows;
+}
+/* `found` holds the averages from `from` on, then the squared spreads. */
+kernel void batch_even(global const float *x, global const float *w, global const float *found, global float *out, int deep, int at, int from) {
+    int i = get_global_id(0), d = i % deep;
+    out[i] = (x[i] - found[from + d]) / sqrt(found[from + deep + d] + 0.00001f) * w[at + d] + w[at + deep + d];
+}
+kernel void batch_blame(global const float *error, global const float *x, global const float *found, global float *piece, int rows, int deep, int shares) {
+    int d = get_global_id(0), s = get_global_id(1), many = (rows + shares - 1) / shares, last = min((s + 1) * many, rows);
+    float gain = 0.0f, bias = 0.0f, mean = found[d];
+    for (int r = s * many; r < last; r++) { float e = error[r * deep + d]; bias += e; gain += e * (x[r * deep + d] - mean); }
+    piece[s * 2 * deep + d] = gain / sqrt(found[deep + d] + 0.00001f);
+    piece[(s * 2 + 1) * deep + d] = bias;
+}
+kernel void batch_back(global const float *error, global const float *x, global const float *w, global const float *found, global const float *slope, global float *below, int rows, int deep, int at) {
+    int i = get_global_id(0), d = i % deep;
+    float shrink = 1.0f / sqrt(found[deep + d] + 0.00001f);
+    below[i] = (error[i] - slope[at + deep + d] / rows - (x[i] - found[d]) * shrink * slope[at + d] / rows) * w[at + d] * shrink;
+}
+/* Moves what is usual a little towards this batch, and puts it back where AdamW just was. */
+kernel void batch_keep(global float *w, global float *usual, global const float *found, int at, float share) {
+    int i = get_global_id(0);
+    usual[i] += (found[i] - usual[i]) * share;
+    w[at + i] = usual[i];
+}
+
+/* The error when the right answer is a label, or parts of two for a mixed example. */
+kernel void judge(global const float *out, global const int *labels, global const int *order, global float *error, global float *losses, int classes, int start, int many, int high, int wide, int luck_low, int luck_high, float mix_, float smooth_) {
+    int b = get_global_id(0), right = labels[order[start + b]], other = labels[order[start + (b + 1) % many]];
+    int4 patch;
+    float own = patch_of(LUCK(b) + 4095UL, mix_, high, wide, &patch);
+    global const float *v = out + b * classes;
+    float top = v[0], sum = 0.0f, loss = 0.0f;
+    for (int i = 1; i < classes; i++) top = fmax(top, v[i]);
+    for (int i = 0; i < classes; i++) sum += exp(v[i] - top);
+    for (int i = 0; i < classes; i++) {
+        float goal = ((i == right ? own : 0.0f) + (i == other ? 1.0f - own : 0.0f)) * (1.0f - smooth_) + smooth_ / classes;
+        error[b * classes + i] = exp(v[i] - top) / sum - goal;
+        loss += goal * (log(sum) + top - v[i]);
+    }
+    losses[start + b] = loss;
+}
+
+/* The error when these numbers should have come out. */
+kernel void measure(global const float *out, global const float *wanted, global const int *order, global float *error, global float *losses, int long_, int start) {
+    int b = get_global_id(0);
+    float loss = 0.0f;
+    for (int i = 0; i < long_; i++) {
+        float miss = out[b * long_ + i] - wanted[order[start + b] * long_ + i];
+        loss += miss * miss / long_;
+        error[b * long_ + i] = 2.0f * miss / long_;
+    }
+    losses[start + b] = loss;
+}
+
+kernel void adamw(global float *value, global float *mean, global float *spread, global const float *slope, float share, float rate, float decay, float warm, float warm2) {
+    int i = get_global_id(0);
+    float g = slope[i] * share;
+    mean[i] = mean[i] * 0.9f + g * 0.1f;
+    spread[i] = spread[i] * 0.999f + g * g * 0.001f;
+    value[i] = value[i] * (1.0f - rate * decay) - rate * warm * mean[i] / (sqrt(spread[i] * warm2) + 0.00000001f);
+}
+"

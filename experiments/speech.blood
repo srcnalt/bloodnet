@@ -1,0 +1,54 @@
+/// Learns to hear which digit someone says, from 2,700 recordings of six people, and is tested on 300 more.
+///     python experiments/get_data.py
+///     blood build speech.main --opt 3 -o speech.exe
+///     speech.exe experiments/data 20
+/// Add a name (george, jackson, lucas, nicolas, theo or yweweler) to keep that person out of the lessons
+/// and test on a voice it has never heard.
+namespace speech
+
+const PEOPLE: [str; 6] = ["george", "jackson", "lucas", "nicolas", "theo", "yweweler"]
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    try {
+        let args = std.os.args()
+        let folder = if args.len() > 0 { args[0] } else { "experiments/data" }
+        let epochs = if args.len() > 1 { std.num.parse_u64(args[1])? } else { 20 }
+        let stranger = if args.len() > 2 { args[2] } else { "" }
+
+        // Each recording becomes a picture: 64 moments, about a second, by 32 pitches.
+        let lessons = bloodnet.Dataset.new(64 * 32)
+        let exam = bloodnet.Dataset.new(64 * 32)
+        for digit in 0..10 {
+            for person in PEOPLE {
+                for take in 0..50 {
+                    let sound = bloodnet.Sound.from_wav(std.sys.Fs.read("$folder/speech/${digit}_${person}_$take.wav")?)?
+                    let picture = sound.picture(64, 32)
+                    // The dataset's own rule: the first five takes of each digit are the exam.
+                    let held = if stranger.is_empty() { take < 5 } else { person == stranger }
+                    if held { exam.add(picture, digit) } else { lessons.add(picture, digit) }
+                }
+            }
+        }
+
+        let model = bloodnet.Model.new(64, 32, 1, 1)
+        model.conv(16, 3)
+        model.relu()
+        model.pool(2)
+        model.conv(32, 3)
+        model.relu()
+        model.pool(2)
+        model.conv(32, 3)
+        model.relu()
+        model.pool(2)
+        model.drop(0.3)
+        model.dense(10)
+
+        let began = std.perf.now_ns()
+        let losses = provide { std.tasks.PoolTasks } { model.train(lessons, bloodnet.Course { epochs }) }
+        let ms = (std.perf.now_ns() - began).to_f64() / 1000000.0
+        std.sys.Stdio.write_out("ms=$ms size=${model.size()} loss=${losses[losses.len() - 1]} accuracy=${model.accuracy(exam)} on ${exam.len()} recordings\n")?
+        0
+    } catch {
+        _ => { std.sys.Stdio.eprintln("usage: speech [folder with the recordings] [epochs] [person to keep out]"); 1 }
+    }
+}

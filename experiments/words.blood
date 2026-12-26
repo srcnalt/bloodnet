@@ -1,0 +1,95 @@
+/// Learns 35 spoken words (yes, no, left, right, stop, cat, zero to nine, ...) from 84,843 recordings of 2,112
+/// people, and is tested on 250 people it has never heard. On the graphics card.
+///     python experiments/get_big_data.py
+///     blood build words.main --opt 3 -o words.exe
+///     words.exe experiments/data 20
+/// Add a WAV file of your own voice at the end, about a second long, and it says what it hears.
+namespace words
+
+const FRAMES: u64 = 64
+const BANDS: u64 = 40
+/// A byte for the word, then a second of sound: 16,000 samples of two bytes.
+const ROW: u64 = 32001
+
+/// Turns every recording into a picture of its pitches, on all CPU cores.
+priv fn pictures(path: str, rows: u64) -> bloodnet.Dataset needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let data = bloodnet.Dataset.new(FRAMES * BANDS)
+    let start: u64 = 0
+    while start < rows {
+        // A few thousand at a time, so they never all have to fit in memory.
+        let many = std.num.min(4096, rows - start)
+        let bytes = std.sys.Fs.read_exact_at(file, start * ROW, many * ROW)?
+        let part = Vec.filled<f32>(many * FRAMES * BANDS, 0.0)
+        std.tasks.par_for_chunks_mut(mut part, FRAMES * BANDS, { i, mut picture =>
+            let sound = bloodnet.Sound { samples: [], rate: 16000 }
+            for k in 0..16000 {
+                let v = bytes[i * ROW + 1 + k * 2].to_f32() + bytes[i * ROW + 2 + k * 2].to_f32() * 256.0
+                sound.samples.push((if v >= 32768.0 { v - 65536.0 } else { v }) / 32768.0)
+            }
+            let made = sound.picture(FRAMES, BANDS)
+            for k in 0..picture.len() { picture[k] = made[k] }
+        })
+        for v in part { data.inputs.push(v) }
+        for i in 0..many { data.labels.push(bytes[i * ROW].to_u64()) }
+        start += many
+    }
+    data
+}
+
+/// Two layers that learn what to add to the picture so far.
+priv fn block(mut model: bloodnet.Model, channels: u64) {
+    model.conv(channels, 3)
+    model.norm()
+    model.relu()
+    model.conv(channels, 3)
+    model.norm()
+    model.skip(5)
+    model.relu()
+}
+
+/// Half the size, more channels.
+priv fn shrink(mut model: bloodnet.Model, channels: u64) {
+    model.conv(channels, 3)
+    model.norm()
+    model.relu()
+    model.pool(2)
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    try {
+        let args = std.os.args()
+        let folder = if args.len() > 0 { args[0] } else { "experiments/data" }
+        let epochs = if args.len() > 1 { std.num.parse_u64(args[1])? } else { 20 }
+        // Read first, so a bad recording doesn't cost you the training. Speak right away: only the first second counts.
+        let mine = if args.len() > 2 { bloodnet.Sound.from_wav(std.sys.Fs.read(args[2])?)?.picture(FRAMES, BANDS) } else { [] }
+        let names = std.sys.Fs.read_text("$folder/words.txt")?.split("\n")
+        let (lessons, exam) = provide { std.tasks.PoolTasks } { (pictures("$folder/words-train.bin", 84843)?, pictures("$folder/words-test.bin", 11005)?) }
+
+        let model = bloodnet.Model.new(FRAMES, BANDS, 1, 1)
+        shrink(mut model, 32)
+        shrink(mut model, 64)
+        block(mut model, 64)
+        shrink(mut model, 128)
+        block(mut model, 128)
+        model.average()
+        model.drop(0.3)
+        model.dense(names.len())
+
+        provide { bloodnet.GpuDriver } {
+            std.sys.Stdio.write_out("${bloodnet.gpu_name()?}, ${model.size()} weights, ${lessons.len()} recordings\n")?
+            let began = std.perf.now_ns()
+            let losses = model.train_on_gpu(lessons, bloodnet.Course { epochs, batch: 128, rate: 0.003, decay: 0.05, shift: 4 })?
+            let ms = (std.perf.now_ns() - began).to_f64() / 1000000.0
+            std.sys.Stdio.write_out("ms=$ms size=${model.size()} loss=${losses[losses.len() - 1]} accuracy=${model.accuracy_on_gpu(exam)?} on ${exam.len()} recordings of new voices\n")?
+            for i in 0..8 { std.sys.Stdio.write_out("  recording ${i * 1375}, someone saying ${names[exam.labels[i * 1375]]}: it hears ${names[model.predict(exam.input(i * 1375))]}\n")? }
+        }
+        if mine.len() > 0 { std.sys.Stdio.write_out("I heard: ${names[model.predict(mine)]}\n")? }
+        0
+    } catch {
+        bloodnet.BadSound { .. } => { std.sys.Stdio.eprintln("can't read that recording: save it as a 16-bit WAV"); 1 }
+        bloodnet.NoGpu { why } => { std.sys.Stdio.eprintln("graphics card: $why"); 1 }
+        _ => { std.sys.Stdio.eprintln("usage: words [folder with words-train.bin] [epochs] [recording.wav]"); 1 }
+    }
+}

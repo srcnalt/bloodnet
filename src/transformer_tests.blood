@@ -1,0 +1,63 @@
+namespace bloodnet
+
+/// Nudges weights by hand and checks that the loss moves as much as the net said it would.
+test "transformer slopes match hand-nudged weights" {
+    let model = Transformer.new("abcde", 3, width: 8, heads: 2, layers: 2, window: 6)
+    let by = compass(2, 6)
+    let ids: Vec<u64> = [0, 3, 1, 4, 2, 2]
+    let next: Vec<u64> = [3, 1, 4, 2, 2, 0]
+    let spare: Vec<Vec<f32>> = []
+    let slope = zeros(model.size())
+    blame_transformer(model, ids, next, by, mut slope, mut spare)
+    let checked: u64 = 0
+    for w in 0..model.size() {
+        if w % 7 != 0 { continue }
+        let up = model.clone()
+        let down = model.clone()
+        up.weights[w] += 0.0025
+        down.weights[w] -= 0.0025
+        let unused = zeros(model.size())
+        let measured = (blame_transformer(up, ids, next, by, mut unused, mut spare) - blame_transformer(down, ids, next, by, mut unused, mut spare)) / 0.005
+        assert std.f64.abs(slope[w].to_f64() - measured) < 0.002
+        checked += 1
+    }
+    assert checked > 150
+}
+
+test "a transformer never looks ahead" {
+    let model = Transformer.new("abcde", 3, width: 8, heads: 2, layers: 2, window: 5)
+    let by = compass(2, 5)
+    let spare: Vec<Vec<f32>> = []
+    let one = run_transformer(model, [0, 3, 1, 4, 2], by, mut spare)
+    let two = run_transformer(model, [0, 3, 1, 2, 0], by, mut spare)
+    for i in 0..15 { assert std.f32.abs(one.scores[i] - two.scores[i]) < 0.00001 }
+    assert one.scores[15] != two.scores[15]
+}
+
+test "a transformer learns a rhyme by heart, and a saved one loads back" {
+    let rhyme = "one for sorrow, two for joy, three for a girl, four for a boy. "
+    let model = Transformer.new(rhyme, 1, width: 32, heads: 4, layers: 1, window: 24)
+    let losses = provide { std.tasks.PoolTasks } { model.train("$rhyme$rhyme$rhyme", steps: 150, batch: 4, rate: 0.01) }
+    assert losses[149] < 0.2
+    let said = model.write("two for joy,", 18, heat: 0.1)
+    assert said == " three for a girl,"
+    let back = Transformer.load(model.save())?
+    assert back.write("two for joy,", 18, heat: 0.1) == said
+}
+
+test "the quick exp is close to the exact one" {
+    let v: Vec<f32> = [0.0, -0.5, 3.0, -7.0, 1.25, 2.0, -19.0, 0.1, 2.5]
+    let exact = v.clone()
+    softmax(mut exact)
+    soften(mut v)
+    for i in 0..9 { assert std.f32.abs(v[i] - exact[i]) < 0.00001 }
+}
+
+/// The numbers come from the same net in PyTorch, started from the same weights.
+test "a transformer learns the same as its twin in PyTorch" {
+    let rhyme = "one for sorrow, two for joy, three for a girl, four for a boy. "
+    let model = Transformer.new(rhyme, 1, width: 8, heads: 2, layers: 2, window: 8)
+    let losses = provide { std.tasks.PoolTasks } { model.train(rhyme, steps: 20, batch: 2, rate: 0.03, decay: 0.5) }
+    assert std.f64.abs(losses[0] - 3.54812) < 0.0001
+    assert std.f64.abs(losses[19] - 2.593669) < 0.0005
+}

@@ -1,0 +1,549 @@
+/// The loops that all the time goes into, eight floats at a step. The `4` versions do four rows in
+/// one pass, so the row they share is read from memory once instead of four times.
+namespace bloodnet
+
+/// `a * b + c` in one instruction.
+@inline(always)
+priv fn mul_add(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.fma(a, b, c) }
+
+/// Sum of `a[i] * b[i]`.
+pub fn dot(a: [f32], b: [f32]) -> f32 requires a.len() == b.len() {
+    let n = a.len()
+    let i: u64 = 0
+    let s0 = std.simd.f32x8.splat(0.0)
+    let s1 = std.simd.f32x8.splat(0.0)
+    let s2 = std.simd.f32x8.splat(0.0)
+    let s3 = std.simd.f32x8.splat(0.0)
+    while i + 32 <= n {
+        s0 = mul_add(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), s0)
+        s1 = mul_add(std.simd.f32x8.load_slice(a, i + 8), std.simd.f32x8.load_slice(b, i + 8), s1)
+        s2 = mul_add(std.simd.f32x8.load_slice(a, i + 16), std.simd.f32x8.load_slice(b, i + 16), s2)
+        s3 = mul_add(std.simd.f32x8.load_slice(a, i + 24), std.simd.f32x8.load_slice(b, i + 24), s3)
+        i += 32
+    }
+    while i + 8 <= n {
+        s0 = mul_add(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), s0)
+        i += 8
+    }
+    let pairs = std.simd.f32x8.add(std.simd.f32x8.add(s0, s1), std.simd.f32x8.add(s2, s3))
+    let total = sum8(pairs)
+    while i < n {
+        total += a[i] * b[i]
+        i += 1
+    }
+    total
+}
+
+/// `y[i] += k * x[i]`.
+pub fn add_scaled(mut y: [f32], x: [f32], k: f32) requires y.len() == x.len() {
+    let n = x.len()
+    let i: u64 = 0
+    let ks = std.simd.f32x8.splat(k)
+    while i + 8 <= n {
+        let sum = mul_add(std.simd.f32x8.load_slice(x, i), ks, std.simd.f32x8.load_slice(y, i))
+        std.simd.f32x8.store_slice(sum, mut y, i)
+        i += 8
+    }
+    while i < n {
+        y[i] += k * x[i]
+        i += 1
+    }
+}
+
+/// `dot(w, a)`, `dot(w, b)`, `dot(w, c)` and `dot(w, d)`.
+@inline
+pub fn dot4(w: [f32], a: [f32], b: [f32], c: [f32], d: [f32]) -> (f32, f32, f32, f32)
+    requires a.len() == w.len() && b.len() == w.len() && c.len() == w.len() && d.len() == w.len() {
+    let n = w.len()
+    let i: u64 = 0
+    let sa = std.simd.f32x8.splat(0.0)
+    let sb = std.simd.f32x8.splat(0.0)
+    let sc = std.simd.f32x8.splat(0.0)
+    let sd = std.simd.f32x8.splat(0.0)
+    while i + 8 <= n {
+        let ws = std.simd.f32x8.load_slice(w, i)
+        sa = mul_add(ws, std.simd.f32x8.load_slice(a, i), sa)
+        sb = mul_add(ws, std.simd.f32x8.load_slice(b, i), sb)
+        sc = mul_add(ws, std.simd.f32x8.load_slice(c, i), sc)
+        sd = mul_add(ws, std.simd.f32x8.load_slice(d, i), sd)
+        i += 8
+    }
+    let ta = sum8(sa)
+    let tb = sum8(sb)
+    let tc = sum8(sc)
+    let td = sum8(sd)
+    while i < n {
+        ta += w[i] * a[i]
+        tb += w[i] * b[i]
+        tc += w[i] * c[i]
+        td += w[i] * d[i]
+        i += 1
+    }
+    (ta, tb, tc, td)
+}
+
+/// `y[i] += ka * a[i] + kb * b[i] + kc * c[i] + kd * d[i]`.
+@inline
+pub fn add_scaled4(mut y: [f32], a: [f32], ka: f32, b: [f32], kb: f32, c: [f32], kc: f32, d: [f32], kd: f32)
+    requires a.len() == y.len() && b.len() == y.len() && c.len() == y.len() && d.len() == y.len() {
+    let n = y.len()
+    let i: u64 = 0
+    let va = std.simd.f32x8.splat(ka)
+    let vb = std.simd.f32x8.splat(kb)
+    let vc = std.simd.f32x8.splat(kc)
+    let vd = std.simd.f32x8.splat(kd)
+    while i + 8 <= n {
+        let sum = std.simd.f32x8.load_slice(y, i)
+        sum = mul_add(std.simd.f32x8.load_slice(a, i), va, sum)
+        sum = mul_add(std.simd.f32x8.load_slice(b, i), vb, sum)
+        sum = mul_add(std.simd.f32x8.load_slice(c, i), vc, sum)
+        sum = mul_add(std.simd.f32x8.load_slice(d, i), vd, sum)
+        std.simd.f32x8.store_slice(sum, mut y, i)
+        i += 8
+    }
+    while i < n {
+        y[i] += ka * a[i] + kb * b[i] + kc * c[i] + kd * d[i]
+        i += 1
+    }
+}
+
+/// ReLU: every number that isn't above zero becomes zero.
+pub fn rectify(mut v: [f32]) {
+    let n = v.len()
+    let i: u64 = 0
+    let zero = std.simd.f32x8.splat(0.0)
+    while i + 8 <= n {
+        std.simd.f32x8.store_slice(std.simd.f32x8.max(std.simd.f32x8.load_slice(v, i), zero), mut v, i)
+        i += 8
+    }
+    while i < n {
+        v[i] = if v[i] > 0.0 { v[i] } else { 0.0 }
+        i += 1
+    }
+}
+
+/// Raises `best[i]` to `v[i]` where that's larger.
+@inline
+pub fn keep_larger(mut best: [f32], v: [f32]) requires best.len() == v.len() {
+    let n = v.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.f32x8.store_slice(std.simd.f32x8.max(std.simd.f32x8.load_slice(v, i), std.simd.f32x8.load_slice(best, i)), mut best, i)
+        i += 8
+    }
+    while i < n {
+        if v[i] > best[i] { best[i] = v[i] }
+        i += 1
+    }
+}
+
+/// Moves `error[i]` over to `to[i]` wherever `v[i]` was the best.
+@inline
+pub fn hand_over(mut to: [f32], mut error: [f32], v: [f32], best: [f32])
+    requires to.len() == v.len() && error.len() == v.len() && best.len() == v.len() {
+    let n = v.len()
+    let i: u64 = 0
+    let zero = std.simd.f32x8.splat(0.0)
+    while i + 8 <= n {
+        let won = std.simd.f32x8.load_slice(v, i) >= std.simd.f32x8.load_slice(best, i)
+        let e = std.simd.f32x8.load_slice(error, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(std.simd.f32x8.load_slice(to, i), std.simd.f32x8.select(won, e, zero)), mut to, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.select(won, zero, e), mut error, i)
+        i += 8
+    }
+    while i < n {
+        if v[i] >= best[i] {
+            to[i] += error[i]
+            error[i] = 0.0
+        }
+        i += 1
+    }
+}
+
+/// Zeroes `v[i]` wherever `by[i]` isn't above zero.
+pub fn keep_where_positive(mut v: [f32], by: [f32]) requires v.len() == by.len() {
+    let n = v.len()
+    let i: u64 = 0
+    let zero = std.simd.f32x8.splat(0.0)
+    while i + 8 <= n {
+        let kept = std.simd.f32x8.select(std.simd.f32x8.load_slice(by, i) > zero, std.simd.f32x8.load_slice(v, i), zero)
+        std.simd.f32x8.store_slice(kept, mut v, i)
+        i += 8
+    }
+    while i < n {
+        v[i] = if by[i] > 0.0 { v[i] } else { 0.0 }
+        i += 1
+    }
+}
+
+/// Adds up the eight lanes in pairs, which is quicker than one after another.
+@inline(always)
+priv fn sum8(v: simd<f32, 8>) -> f32 {
+    let x = std.simd.f32x8.to_array(v)
+    ((x[0] + x[4]) + (x[2] + x[6])) + ((x[1] + x[5]) + (x[3] + x[7]))
+}
+
+/// Rounds numbers too small to matter to zero. Left alone they shrink until the CPU gets very slow at them.
+@inline(always)
+priv fn settle(v: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.select(std.simd.f32x8.abs(v) > std.simd.f32x8.splat(0.00000000000000000001), v, std.simd.f32x8.splat(0.0))
+}
+
+/// One momentum step: `speed = momentum * speed + share * slope`, `value -= rate * speed`, `slope = 0`.
+pub fn step(mut value: [f32], mut speed: [f32], mut slope: [f32], share: f32, rate: f32, momentum: f32)
+    requires value.len() == speed.len() && value.len() == slope.len() {
+    let n = value.len()
+    let i: u64 = 0
+    let keep = std.simd.f32x8.splat(momentum)
+    let part = std.simd.f32x8.splat(share)
+    let back = std.simd.f32x8.splat(-rate)
+    let zero = std.simd.f32x8.splat(0.0)
+    while i + 8 <= n {
+        let fresh = std.simd.f32x8.mul(std.simd.f32x8.load_slice(slope, i), part)
+        let v = settle(mul_add(std.simd.f32x8.load_slice(speed, i), keep, fresh))
+        std.simd.f32x8.store_slice(v, mut speed, i)
+        std.simd.f32x8.store_slice(mul_add(v, back, std.simd.f32x8.load_slice(value, i)), mut value, i)
+        std.simd.f32x8.store_slice(zero, mut slope, i)
+        i += 8
+    }
+    while i < n {
+        speed[i] = momentum * speed[i] + share * slope[i]
+        value[i] -= rate * speed[i]
+        slope[i] = 0.0
+        i += 1
+    }
+}
+
+/// Multiplies each of `count` rows of `input`, `n` long, by the table `weights`, one row per output.
+pub fn times(weights: [f32], n: u64, input: [f32], mut out: [f32], count: u64) {
+    let m = weights.len() / n
+    if n < 32 && n % 8 > 0 && count >= 32 {
+        // Short rows that don't fill whole lanes go quicker on their side, where many outputs grow at once.
+        let side = Vec.filled<f32>(n * m, 0.0)
+        for o in 0..m { for i in 0..n { side[i * m + o] = weights[o * n + i] } }
+        clear(mut out[0..count * m])
+        add_product(mut out, input, n, 1, side, count, n, m)
+        return
+    }
+    let o: u64 = 0
+    while o + 4 <= m {
+        let s: u64 = 0
+        while s + 3 <= count {
+            dot4x3(row(weights, o, n), row(weights, o + 1, n), row(weights, o + 2, n), row(weights, o + 3, n),
+                row(input, s, n), row(input, s + 1, n), row(input, s + 2, n), mut out[s * m + o..(s + 2) * m + o + 4], m)
+            s += 3
+        }
+        while s < count {
+            let (a, b, c, d) = dot4(row(input, s, n), row(weights, o, n), row(weights, o + 1, n), row(weights, o + 2, n), row(weights, o + 3, n))
+            out[s * m + o] = a
+            out[s * m + o + 1] = b
+            out[s * m + o + 2] = c
+            out[s * m + o + 3] = d
+            s += 1
+        }
+        o += 4
+    }
+    while o < m {
+        for s in 0..count { out[s * m + o] = dot(row(weights, o, n), row(input, s, n)) }
+        o += 1
+    }
+}
+
+/// The dot products of four rows with three others, all twelve in one pass. Results land `gap` apart in `out`.
+priv fn dot4x3(a: [f32], b: [f32], c: [f32], d: [f32], x: [f32], y: [f32], z: [f32], mut out: [f32], gap: u64)
+    requires b.len() == a.len() && c.len() == a.len() && d.len() == a.len() && x.len() == a.len() && y.len() == a.len() && z.len() == a.len() {
+    let n = a.len()
+    let zero = std.simd.f32x8.splat(0.0)
+    let ax = zero
+    let ay = zero
+    let az = zero
+    let bx = zero
+    let by = zero
+    let bz = zero
+    let cx = zero
+    let cy = zero
+    let cz = zero
+    let dx = zero
+    let dy = zero
+    let dz = zero
+    let i: u64 = 0
+    while i + 8 <= n {
+        let xs = std.simd.f32x8.load_slice(x, i)
+        let ys = std.simd.f32x8.load_slice(y, i)
+        let zs = std.simd.f32x8.load_slice(z, i)
+        let w = std.simd.f32x8.load_slice(a, i)
+        ax = mul_add(w, xs, ax)
+        ay = mul_add(w, ys, ay)
+        az = mul_add(w, zs, az)
+        w = std.simd.f32x8.load_slice(b, i)
+        bx = mul_add(w, xs, bx)
+        by = mul_add(w, ys, by)
+        bz = mul_add(w, zs, bz)
+        w = std.simd.f32x8.load_slice(c, i)
+        cx = mul_add(w, xs, cx)
+        cy = mul_add(w, ys, cy)
+        cz = mul_add(w, zs, cz)
+        w = std.simd.f32x8.load_slice(d, i)
+        dx = mul_add(w, xs, dx)
+        dy = mul_add(w, ys, dy)
+        dz = mul_add(w, zs, dz)
+        i += 8
+    }
+    let first: [f32; 4] = [sum8(ax), sum8(bx), sum8(cx), sum8(dx)]
+    let second: [f32; 4] = [sum8(ay), sum8(by), sum8(cy), sum8(dy)]
+    let third: [f32; 4] = [sum8(az), sum8(bz), sum8(cz), sum8(dz)]
+    while i < n {
+        let w: [f32; 4] = [a[i], b[i], c[i], d[i]]
+        for k in 0..4 {
+            first[k] += w[k] * x[i]
+            second[k] += w[k] * y[i]
+            third[k] += w[k] * z[i]
+        }
+        i += 1
+    }
+    for k in 0..4u64 {
+        out[k] = first[k]
+        out[gap + k] = second[k]
+        out[gap * 2 + k] = third[k]
+    }
+}
+
+/// Adds to `slope` how much each weight of `times` added to the error.
+pub fn blame_weights(n: u64, input: [f32], error: [f32], count: u64, mut slope: [f32]) {
+    let m = slope.len() / n
+    add_product(mut slope, error, 1, m, input, m, count, n)
+}
+
+/// Sets `below` to how much each input of `times` added to the error.
+pub fn blame_inputs(weights: [f32], n: u64, error: [f32], count: u64, mut below: [f32]) {
+    let m = weights.len() / n
+    clear(mut below[0..count * n])
+    add_product(mut below, error, m, 1, weights, count, m, n)
+}
+
+pub fn copy(mut to: [f32], from: [f32]) requires to.len() == from.len() { for i in 0..to.len() { to[i] = from[i] } }
+
+/// `to[i] += from[i]`.
+pub fn add(mut to: [f32], from: [f32]) requires to.len() == from.len() { for i in 0..to.len() { to[i] += from[i] } }
+
+pub fn clear(mut v: [f32]) { for i in 0..v.len() { v[i] = 0.0 } }
+
+/// Adds the matrix product of `a` and `b` to `out`, which has `rows` rows of `cols`.
+///
+/// Row `r`, column `k` of `a` is at `a[r * down + k * right]`, so `a` can lie on its side. `b` has `long` rows of
+/// `cols`. Both are first copied into the order they are read in. Then the CPU does 4 rows by 16 columns at a
+/// time, which fit in its registers.
+pub fn add_product(mut out: [f32], a: [f32], down: u64, right: u64, b: [f32], rows: u64, long: u64, cols: u64) {
+    if long == 0 { return }
+    if long == 1 || rows == 1 {
+        // Too thin for tiles.
+        for r in 0..rows { for k in 0..long {
+            let x = a[r * down + k * right]
+            if x != 0.0 { add_scaled(mut out[r * cols..(r + 1) * cols], b[k * cols..(k + 1) * cols], x) }
+        } }
+        return
+    }
+    if long > 256 {
+        // In pieces that fit in the cache.
+        let k: u64 = 0
+        while k < long {
+            let part = std.num.min(256, long - k)
+            add_product(mut out, a[k * right..a.len()], down, right, b[k * cols..(k + part) * cols], rows, part, cols)
+            k += part
+        }
+        return
+    }
+    let tile = Vec.filled<f32>(64, 0.0)
+    let strip = Vec.filled<f32>(long * 16, 0.0)
+    // Few enough rows at once that their copy stays in the fastest cache.
+    let most = std.num.max(4096 / long / 4 * 4, 4)
+    let quads = Vec.filled<f32>(std.num.min(most, rows + 3) * long, 0.0)
+    let first: u64 = 0
+    while first < rows {
+        let many = std.num.min(most, rows - first)
+        let tiles = (many + 3) / 4
+        for r in 0..tiles * 4 {
+            let to = r / 4 * 4 * long + r % 4
+            if r >= many {
+                for k in 0..long { quads[to + k * 4] = 0.0 }
+            } else if right == 1 {
+                let from = a[(first + r) * down..(first + r) * down + long]
+                for k in 0..long { quads[to + k * 4] = from[k] }
+            } else {
+                let from = (first + r) * down
+                for k in 0..long { quads[to + k * 4] = a[from + k * right] }
+            }
+        }
+        let c: u64 = 0
+        while c < cols {
+            let width = std.num.min(16, cols - c)
+            if width < 16 { clear(mut strip) }
+            if width == 16 {
+                for k in 0..long {
+                    let from = b[k * cols + c..k * cols + c + 16]
+                    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(from, 0), mut strip, k * 16)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(from, 8), mut strip, k * 16 + 8)
+                }
+            } else {
+                for k in 0..long { for i in 0..width { strip[k * 16 + i] = b[k * cols + c + i] } }
+            }
+            for t in 0..tiles {
+                multiply_tile(quads[t * 4 * long..(t + 1) * 4 * long], strip, mut tile)
+                for r in 0..std.num.min(4, many - t * 4) {
+                    let at = (first + t * 4 + r) * cols + c
+                    if width == 16 {
+                        std.simd.f32x8.store_slice(std.simd.f32x8.add(std.simd.f32x8.load_slice(out, at), std.simd.f32x8.load_slice(tile, r * 16)), mut out, at)
+                        std.simd.f32x8.store_slice(std.simd.f32x8.add(std.simd.f32x8.load_slice(out, at + 8), std.simd.f32x8.load_slice(tile, r * 16 + 8)), mut out, at + 8)
+                    } else {
+                        for i in 0..width { out[at + i] += tile[r * 16 + i] }
+                    }
+                }
+            }
+            c += 16
+        }
+        first += many
+    }
+}
+
+/// Four rows of `a` times sixteen columns of `b`, both already in reading order.
+priv fn multiply_tile(a: [f32], b: [f32], mut out: [f32]) requires b.len() == a.len() * 4 && out.len() == 64 {
+    let p0 = std.simd.f32x8.splat(0.0)
+    let p1 = p0
+    let q0 = p0
+    let q1 = p0
+    let r0 = p0
+    let r1 = p0
+    let s0 = p0
+    let s1 = p0
+    let i: u64 = 0
+    while i + 4 <= a.len() {
+        let b0 = std.simd.f32x8.load_slice(b, i * 4)
+        let b1 = std.simd.f32x8.load_slice(b, i * 4 + 8)
+        let x = std.simd.f32x8.splat(a[i])
+        p0 = mul_add(x, b0, p0)
+        p1 = mul_add(x, b1, p1)
+        let y = std.simd.f32x8.splat(a[i + 1])
+        q0 = mul_add(y, b0, q0)
+        q1 = mul_add(y, b1, q1)
+        let z = std.simd.f32x8.splat(a[i + 2])
+        r0 = mul_add(z, b0, r0)
+        r1 = mul_add(z, b1, r1)
+        let w = std.simd.f32x8.splat(a[i + 3])
+        s0 = mul_add(w, b0, s0)
+        s1 = mul_add(w, b1, s1)
+        i += 4
+    }
+    std.simd.f32x8.store_slice(p0, mut out, 0)
+    std.simd.f32x8.store_slice(p1, mut out, 8)
+    std.simd.f32x8.store_slice(q0, mut out, 16)
+    std.simd.f32x8.store_slice(q1, mut out, 24)
+    std.simd.f32x8.store_slice(r0, mut out, 32)
+    std.simd.f32x8.store_slice(r1, mut out, 40)
+    std.simd.f32x8.store_slice(s0, mut out, 48)
+    std.simd.f32x8.store_slice(s1, mut out, 56)
+}
+
+/// e to the power of each lane, for lanes from -20 to 20: a short series for a 32nd of it, squared five times.
+@inline(always)
+priv fn exp8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let x = std.simd.f32x8.mul(std.simd.f32x8.clamp(v, -20.0, 20.0), std.simd.f32x8.splat(0.03125))
+    let one = std.simd.f32x8.splat(1.0)
+    let y = mul_add(x, std.simd.f32x8.splat(0.0013888889), std.simd.f32x8.splat(0.008333334))
+    y = mul_add(y, x, std.simd.f32x8.splat(0.041666668))
+    y = mul_add(y, x, std.simd.f32x8.splat(0.16666667))
+    y = mul_add(y, x, std.simd.f32x8.splat(0.5))
+    y = mul_add(y, x, one)
+    y = mul_add(y, x, one)
+    for _ in 0..5 { y = std.simd.f32x8.mul(y, y) }
+    y
+}
+
+/// `softmax` with a quicker, slightly rougher `exp`.
+pub fn soften(mut v: [f32]) {
+    let n = v.len()
+    let top = v[0]
+    for x in v { if x > top { top = x } }
+    let total: f32 = 0.0
+    let sum = std.simd.f32x8.splat(0.0)
+    let low = std.simd.f32x8.splat(top)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let e = exp8(std.simd.f32x8.sub(std.simd.f32x8.load_slice(v, i), low))
+        std.simd.f32x8.store_slice(e, mut v, i)
+        sum = std.simd.f32x8.add(sum, e)
+        i += 8
+    }
+    while i < n {
+        v[i] = std.f32.exp(v[i] - top)
+        total += v[i]
+        i += 1
+    }
+    scale(mut v, 1.0 / (total + sum8(sum)))
+}
+
+/// `v[i] *= k`.
+pub fn scale(mut v: [f32], k: f32) {
+    let ks = std.simd.f32x8.splat(k)
+    let i: u64 = 0
+    while i + 8 <= v.len() {
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(v, i), ks), mut v, i)
+        i += 8
+    }
+    while i < v.len() {
+        v[i] *= k
+        i += 1
+    }
+}
+
+/// Squeezes every number into 0 to 1.
+pub fn sigmoid(mut v: [f32]) {
+    let one = std.simd.f32x8.splat(1.0)
+    let i: u64 = 0
+    while i + 8 <= v.len() {
+        let e = exp8(std.simd.f32x8.neg(std.simd.f32x8.load_slice(v, i)))
+        std.simd.f32x8.store_slice(std.simd.f32x8.div(one, std.simd.f32x8.add(one, e)), mut v, i)
+        i += 8
+    }
+    while i < v.len() {
+        v[i] = 1.0 / (1.0 + std.f32.exp(-v[i]))
+        i += 1
+    }
+}
+
+/// One AdamW step: each weight moves by its average slope over the slope's usual size. Clears `slope`.
+pub fn adamw(mut value: [f32], mut mean: [f32], mut spread: [f32], mut slope: [f32], share: f32, rate: f32, decay: f32, count: u64)
+    requires value.len() == mean.len() && value.len() == spread.len() && value.len() == slope.len() {
+    let n = value.len()
+    let (warm, warm2) = warm_up(count)
+    let shares = std.simd.f32x8.splat(share)
+    let rates = std.simd.f32x8.splat(-rate * warm)
+    let warms = std.simd.f32x8.splat(warm2)
+    let tiny = std.simd.f32x8.splat(0.00000001)
+    let kept = std.simd.f32x8.splat(1.0 - rate * decay)
+    let zero = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let g = std.simd.f32x8.mul(std.simd.f32x8.load_slice(slope, i), shares)
+        let m = mul_add(std.simd.f32x8.load_slice(mean, i), std.simd.f32x8.splat(0.9), std.simd.f32x8.mul(g, std.simd.f32x8.splat(0.1)))
+        let v = mul_add(std.simd.f32x8.load_slice(spread, i), std.simd.f32x8.splat(0.999), std.simd.f32x8.mul(std.simd.f32x8.mul(g, g), std.simd.f32x8.splat(0.001)))
+        std.simd.f32x8.store_slice(settle(m), mut mean, i)
+        std.simd.f32x8.store_slice(settle(v), mut spread, i)
+        let by = std.simd.f32x8.div(m, std.simd.f32x8.add(std.simd.f32x8.sqrt(std.simd.f32x8.mul(v, warms)), tiny))
+        std.simd.f32x8.store_slice(mul_add(by, rates, std.simd.f32x8.mul(std.simd.f32x8.load_slice(value, i), kept)), mut value, i)
+        std.simd.f32x8.store_slice(zero, mut slope, i)
+        i += 8
+    }
+    while i < n {
+        let g = slope[i] * share
+        mean[i] = mean[i] * 0.9 + g * 0.1
+        spread[i] = spread[i] * 0.999 + g * g * 0.001
+        value[i] = value[i] * (1.0 - rate * decay) - rate * warm * mean[i] / (std.f32.sqrt(spread[i] * warm2) + 0.00000001)
+        slope[i] = 0.0
+        i += 1
+    }
+}
+
+/// What the two averages of `adamw` are scaled up by at step `count`, since they start at zero.
+pub fn warm_up(count: u64) -> (f32, f32) {
+    ((1.0 / (1.0 - std.f64.exp(count.to_f64() * std.f64.ln(0.9)))).to_f32(), (1.0 / (1.0 - std.f64.exp(count.to_f64() * std.f64.ln(0.999)))).to_f32())
+}

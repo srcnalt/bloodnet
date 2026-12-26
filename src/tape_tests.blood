@@ -1,0 +1,91 @@
+namespace bloodnet
+
+const KINDS: u64 = 23
+
+/// A small calculation around operation `which`. Its result depends on every number that comes out of the operation.
+priv fn around(mut t: Tape, w: Weights, a: Table, b: Table, line: Table, which: u64) -> Var {
+    let x = t.weight(w, a)
+    let y = t.weight(w, b)
+    let r = t.weight(w, line)
+    let up = t.scale(t.mul(x, x), 1.0, 0.5)
+    let out = match which {
+        0 => t.add(x, y), 1 => t.sub(x, r), 2 => t.mul(x, r), 3 => t.div(x, t.scale(t.mul(r, r), 1.0, 0.5)),
+        4 => t.scale(x, -1.5, 0.3), 5 => t.matmul(x, t.transpose(y)), 6 => t.reshape(x, 2, 6), 7 => t.exp(x), 8 => t.log(up),
+        9 => t.sqrt(up), 10 => t.tanh(x), 11 => t.sigmoid(x), 12 => t.relu(x), 13 => t.sin(x), 14 => t.cos(x),
+        15 => t.sum_rows(x), 16 => t.sum_cols(x), 17 => t.softmax(x), 18 => t.cross_entropy(x, [1, 0, 3]), 19 => t.pick(x, [2, 0, 2]),
+        20 => t.join(t.columns(x, 1, 3), y), 21 => t.conv(t.reshape(x, 12, 1), t.reshape(t.columns(t.join(x, y), 1, 7), 2, 9), 3, 3),
+        _ => t.conv(x, t.reshape(y, 1, 12), 1, 3, 2)
+    }
+    // Different weights for each number, so that mixed-up places show.
+    let mark: Vec<f32> = []
+    for i in 0..out.rows * out.cols { mark.push(0.3 + (i % 5).to_f32() * 0.4) }
+    t.mean(t.mul(t.mul(out, out), t.input(out.rows, out.cols, mark)))
+}
+
+/// Nudges numbers by hand and checks that the result moves as much as the tape said it would.
+test "every operation passes back the right slopes" {
+    let w = Weights.new(4)
+    let a = w.random(3, 4)
+    let b = w.random(3, 4)
+    let line = w.random(1, 4)
+    for which in 0..KINDS {
+        let t = Tape.new()
+        let result = around(mut t, w, a, b, line, which)
+        t.back(result)
+        let slopes: Vec<f32> = []
+        for i in 0..3u64 { for v in t.errors[i] { slopes.push(v) } }
+        for i in 0..w.size() {
+            // A nudge across zero would bend relu.
+            if which == 12 && std.f32.abs(w.values[i]) < 0.01 { continue }
+            let ends: Vec<f64> = []
+            for way in [0.005f32, -0.005f32] {
+                let moved = w.clone()
+                moved.values[i] += way
+                let other = Tape.new()
+                let end = around(mut other, moved, a, b, line, which)
+                ends.push(other.value(end)[0].to_f64())
+            }
+            let measured = (ends[0] - ends[1]) / 0.01
+            assert std.f64.abs(slopes[i].to_f64() - measured) < 0.002 + 0.005 * std.f64.abs(measured)
+        }
+    }
+}
+
+test "a table used twice gets the slopes of both" {
+    let w = Weights.new(1)
+    let a = w.filled(1, 1, 3.0)
+    let t = Tape.new()
+    let x = t.weight(w, a)
+    let y = t.add(t.mul(x, x), x)
+    t.back(y)
+    assert t.value(y)[0] == 12.0
+    assert t.slope(x)[0] == 7.0
+}
+
+priv struct Curve { inputs: Vec<f32>, wanted: Vec<f32>, a: Table, plus: Table, b: Table }
+
+impl CustomModel for Curve {
+    fn loss(it: Curve, mut t: Tape, w: Weights, k: u64) -> Var {
+        let i = k % it.inputs.len()
+        let x = t.input(1, 1, [it.inputs[i]])
+        let hidden = t.tanh(t.add(t.matmul(x, t.weight(w, it.a)), t.weight(w, it.plus)))
+        let miss = t.sub(t.matmul(hidden, t.weight(w, it.b)), t.input(1, 1, [it.wanted[i]]))
+        t.mul(miss, miss)
+    }
+}
+
+test "a custom model learns a sine wave, and saved weights load back" {
+    let inputs: Vec<f32> = []
+    let wanted: Vec<f32> = []
+    for i in 0..64u64 {
+        let x = (i * 37 % 64).to_f64() / 32.0 - 1.0
+        inputs.push(x.to_f32())
+        wanted.push(std.f64.sin(x * 3.0).to_f32())
+    }
+    let w = Weights.new(1)
+    let curve = Curve { inputs: move inputs, wanted: move wanted, a: w.random(1, 16), plus: w.random(1, 16), b: w.random(16, 1) }
+    let losses = provide { std.tasks.PoolTasks } { w.learn(curve, steps: 1500, batch: 16, rate: 0.01) }
+    assert losses[0] > 0.1
+    assert losses[1499] < 0.002
+    assert Weights.load(w.save())?.values == w.values
+}

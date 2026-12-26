@@ -1,0 +1,454 @@
+/// A decoder-only transformer for text, the same type of model as Llama: attention with RoPE, RMSNorm and SwiGLU, trained
+/// with AdamW. It reads text letter by letter and learns to write more of it. To design your own, stack the layers in
+/// `sequence.blood` in a `Model`.
+///
+///     let model = bloodnet.Transformer.new(text, 1)
+///     provide { std.tasks.PoolTasks } { model.train(text, steps: 1000) }
+///     let more = model.write("Once upon", 200)
+namespace bloodnet
+
+/// How big the net is. Every field has a default.
+@derive(Copy, std.Json)
+pub struct Shape {
+    /// Numbers per letter. Must divide by `heads`, and by 2 again.
+    width: u64 = 64,
+    heads: u64 = 4,
+    layers: u64 = 2,
+    /// How many letters it looks back.
+    window: u64 = 64,
+}
+
+/// How to study. Every field has a default.
+pub struct Study {
+    steps: u64 = 1000,
+    /// Passages per step, each one window long.
+    batch: u64 = 16,
+    rate: f32 = 0.003,
+    /// How strongly AdamW pulls weights back towards zero.
+    decay: f32 = 0.01,
+    seed: u64 = 1,
+}
+
+/// How to write. Low `heat` plays safe, 1.0 follows the odds. Another `seed` writes something else.
+pub struct Taste { heat: f32 = 0.7, seed: u64 = 1 }
+
+/// All weights lie in one list: letters, then each layer, then the last norm and the scores.
+@derive(std.Json)
+pub struct Transformer { shape: Shape, letters: Vec<u8>, weights: Vec<f32> }
+
+/// Where each part of a layer starts in the list of weights.
+@derive(Copy)
+priv struct Spots { norm: u64, q: u64, k: u64, v: u64, o: u64, norm2: u64, up: u64, gate: u64, down: u64, end: u64 }
+
+/// What one layer worked out on the way forward, kept for the way back.
+priv struct Trace {
+    x: Vec<f32>, normed: Vec<f32>, shrink: Vec<f32>, heads: Vec<Head>, mixed: Vec<f32>,
+    x2: Vec<f32>, normed2: Vec<f32>, shrink2: Vec<f32>, up: Vec<f32>, gate: Vec<f32>, open: Vec<f32>, joined: Vec<f32>,
+}
+
+/// `look` says how much each letter looks at each one before it.
+priv struct Head { q: Vec<f32>, k: Vec<f32>, v: Vec<f32>, look: Vec<f32> }
+
+priv struct Pass { layers: Vec<Trace>, x: Vec<f32>, normed: Vec<f32>, shrink: Vec<f32>, scores: Vec<f32> }
+
+priv fn Transformer.spots(model: Transformer, layer: u64) -> Spots {
+    let d = model.shape.width
+    let h = d * 2
+    let each = d * 2 + d * d * 4 + d * h * 3
+    let s = model.letters.len() * d + layer * each
+    Spots {
+        norm: s, q: s + d, k: s + d + d * d, v: s + d + d * d * 2, o: s + d + d * d * 3, norm2: s + d + d * d * 4,
+        up: s + d * 2 + d * d * 4, gate: s + d * 2 + d * d * 4 + d * h, down: s + d * 2 + d * d * 4 + d * h * 2, end: s + each
+    }
+}
+
+/// A net that knows the letters of `text` but hasn't studied it yet. The same seed gives the same net.
+pub fn Transformer.new(text: str, seed: u64, shape: Shape = Shape {}) -> Transformer
+    requires shape.heads > 0 && shape.width % (shape.heads * 2) == 0 && shape.window > 0 && text.len() > 0 {
+    let seen = Vec.filled<bool>(256, false)
+    let bytes: [u8] = text
+    for b in bytes { seen[b.to_u64()] = true }
+    let letters: Vec<u8> = []
+    for b in 0..256u64 { if seen[b] { letters.push(b.to_u8()) } }
+    let model = Transformer { shape, letters: move letters, weights: [] }
+    let d = model.shape.width
+    let k: u64 = 0
+    // Even spread, narrower for wider inputs. The two parts that write back into the text start smaller.
+    let limit = std.f64.sqrt(3.0 / d.to_f64())
+    let quiet = limit / std.f64.sqrt(2.0 * model.shape.layers.to_f64())
+    let weights: Vec<f32> = []
+    scatter(mut weights, mut k, seed, model.letters.len() * d, limit)
+    for _ in 0..model.shape.layers {
+        for _ in 0..d { weights.push(1.0) }
+        scatter(mut weights, mut k, seed, d * d * 3, limit)
+        scatter(mut weights, mut k, seed, d * d, quiet)
+        for _ in 0..d { weights.push(1.0) }
+        scatter(mut weights, mut k, seed, d * d * 4, limit)
+        scatter(mut weights, mut k, seed, d * d * 2, quiet)
+    }
+    for _ in 0..d { weights.push(1.0) }
+    scatter(mut weights, mut k, seed, model.letters.len() * d, limit)
+    model.weights = move weights
+    model
+}
+
+/// Adds `n` weights spread evenly between `-limit` and `limit`.
+priv fn scatter(mut weights: Vec<f32>, mut k: u64, seed: u64, n: u64, limit: f64) {
+    for _ in 0..n {
+        weights.push(((unit(seed, k) * 2.0 - 1.0) * limit).to_f32())
+        k += 1
+    }
+}
+
+/// How many numbers it has learned.
+pub fn Transformer.size(model: Transformer) -> u64 { model.weights.len() }
+
+/// The place of each letter in `letters`. Letters it has never seen become the first one.
+priv fn Transformer.read(model: Transformer, text: str) -> Vec<u64> {
+    let place = Vec.filled<u64>(256, 0)
+    for i in 0..model.letters.len() { place[model.letters[i].to_u64()] = i }
+    let out: Vec<u64> = []
+    let bytes: [u8] = text
+    for b in bytes { out.push(place[b.to_u64()]) }
+    out
+}
+
+priv fn zeros(n: u64) -> Vec<f32> { Vec.filled<f32>(n, 0.0) }
+
+/// Zeros in a used list if one fits. Asking the system for this much memory every time is slow.
+priv fn blank(mut spare: Vec<Vec<f32>>, n: u64) -> Vec<f32> {
+    let v = try { spare.pop()? } catch { _ => return zeros(n) }
+    if v.len() != n { return zeros(n) }
+    clear(mut v)
+    v
+}
+
+/// Brings each row to the same loudness, then scales each column by `gain`.
+priv fn norm(gain: [f32], x: [f32], mut out: [f32], mut shrink: [f32], count: u64) {
+    let d = gain.len()
+    for s in 0..count {
+        let r = 1.0 / std.f32.sqrt(dot(row(x, s, d), row(x, s, d)) / d.to_f32() + 0.00001)
+        shrink[s] = r
+        for i in s * d..(s + 1) * d { out[i] = x[i] * r * gain[i - s * d] }
+    }
+}
+
+/// Passes `error` back through `norm`, adding it to `below`.
+priv fn norm_back(gain: [f32], x: [f32], shrink: [f32], error: [f32], mut slope: [f32], mut below: [f32], count: u64) {
+    let d = gain.len()
+    for s in 0..count {
+        let r = shrink[s]
+        let along: f32 = 0.0
+        for i in 0..d {
+            let at = s * d + i
+            slope[i] += error[at] * x[at] * r
+            along += x[at] * error[at] * gain[i]
+        }
+        let pull = along * r * r * r / d.to_f32()
+        for i in 0..d { below[s * d + i] += error[s * d + i] * gain[i] * r - x[s * d + i] * pull }
+    }
+}
+
+/// Where RoPE points for each place in the text: a cosine and a sine for every pair of numbers in a head.
+priv struct Compass { cos: Vec<f32>, sin: Vec<f32> }
+
+priv fn compass(half: u64, count: u64) -> Compass {
+    let out = Compass { cos: [], sin: [] }
+    for t in 0..count {
+        for i in 0..half {
+            let angle = t.to_f64() * std.f64.exp(-std.f64.ln(10000.0) * i.to_f64() / half.to_f64())
+            out.cos.push(std.f64.cos(angle).to_f32())
+            out.sin.push(std.f64.sin(angle).to_f32())
+        }
+    }
+    out
+}
+
+/// Turns each letter's pairs by the angle of its place. `way` -1 turns them back.
+priv fn turn(mut x: [f32], by: Compass, half: u64, way: f32) {
+    for t in 0..x.len() / (half * 2) {
+        for i in 0..half {
+            let a = t * half * 2 + i
+            let c = by.cos[t * half + i]
+            let s = by.sin[t * half + i] * way
+            let p = x[a]
+            let q = x[a + half]
+            x[a] = p * c - q * s
+            x[a + half] = p * s + q * c
+        }
+    }
+}
+
+/// One head's share of every row, side by side.
+priv fn take_head(x: [f32], d: u64, each: u64, head: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(x.len() / d * each)
+    for s in 0..x.len() / d { for v in x[s * d + head * each..s * d + (head + 1) * each] { out.push(v) } }
+    out
+}
+
+priv fn give_head(part: [f32], mut x: [f32], d: u64, each: u64, head: u64) {
+    for s in 0..x.len() / d { for i in 0..each { x[s * d + head * each + i] = part[s * each + i] } }
+}
+
+/// Reads one passage and scores what comes after each of its letters.
+priv fn run_transformer(model: Transformer, ids: [u64], by: Compass, mut spare: Vec<Vec<f32>>) -> Pass {
+    let d = model.shape.width
+    let h = d * 2
+    let heads = model.shape.heads
+    let each = d / heads
+    let count = ids.len()
+    let w: [f32] = model.weights
+    let x = Vec.with_capacity<f32>(count * d)
+    for id in ids { for v in row(w, id, d) { x.push(v) } }
+    let layers: Vec<Trace> = []
+    for l in 0..model.shape.layers {
+        let at = model.spots(l)
+        let normed = zeros(count * d)
+        let shrink = zeros(count)
+        norm(w[at.norm..at.q], x, mut normed, mut shrink, count)
+        let q = zeros(count * d)
+        let k = zeros(count * d)
+        let v = zeros(count * d)
+        times(w[at.q..at.k], d, normed, mut q, count)
+        times(w[at.k..at.v], d, normed, mut k, count)
+        times(w[at.v..at.o], d, normed, mut v, count)
+
+        let minds: Vec<Head> = []
+        let mixed = zeros(count * d)
+        for n in 0..heads {
+            let (mind, said) = attend(take_head(q, d, each, n), take_head(k, d, each, n), take_head(v, d, each, n), by, each, count, true)
+            give_head(said, mut mixed, d, each, n)
+            minds.push(move mind)
+        }
+        let wrote = zeros(count * d)
+        times(w[at.o..at.norm2], d, mixed, mut wrote, count)
+        let x2 = x.clone()
+        add_scaled(mut x2, wrote, 1.0)
+
+        // SwiGLU: one half decides how much of the other gets through.
+        let normed2 = zeros(count * d)
+        let shrink2 = zeros(count)
+        norm(w[at.norm2..at.up], x2, mut normed2, mut shrink2, count)
+        let up = blank(mut spare, count * h)
+        let gate = blank(mut spare, count * h)
+        times(w[at.up..at.gate], d, normed2, mut up, count)
+        times(w[at.gate..at.down], d, normed2, mut gate, count)
+        let open = blank(mut spare, count * h)
+        copy(mut open, gate)
+        sigmoid(mut open)
+        let joined = blank(mut spare, count * h)
+        for i in 0..count * h { joined[i] = up[i] * gate[i] * open[i] }
+        times(w[at.down..at.end], h, joined, mut wrote, count)
+        let next = x2.clone()
+        add_scaled(mut next, wrote, 1.0)
+        layers.push(Trace {
+            x: std.mem.replace(mut x, move next), normed: move normed, shrink: move shrink, heads: move minds, mixed: move mixed,
+            x2: move x2, normed2: move normed2, shrink2: move shrink2, up: move up, gate: move gate, open: move open, joined: move joined,
+        })
+    }
+    let last = model.spots(model.shape.layers).norm
+    let normed = zeros(count * d)
+    let shrink = zeros(count)
+    norm(w[last..last + d], x, mut normed, mut shrink, count)
+    let scores = zeros(count * model.letters.len())
+    times(w[last + d..w.len()], d, normed, mut scores, count)
+    Pass { layers: move layers, x: move x, normed: move normed, shrink: move shrink, scores: move scores }
+}
+
+/// One head: every letter asks (`q`), finds the letters that match (`k`) and takes what they say (`v`).
+priv fn attend(move q: Vec<f32>, move k: Vec<f32>, move v: Vec<f32>, by: Compass, each: u64, count: u64, causal: bool) -> (Head, Vec<f32>) {
+    turn(mut q, by, each / 2, 1.0)
+    turn(mut k, by, each / 2, 1.0)
+    let look = zeros(count * count)
+    times(k, each, q, mut look, count)
+    scale(mut look, 1.0 / std.f32.sqrt(each.to_f32()))
+    for s in 0..count {
+        // With `causal`, a letter can't look ahead.
+        let end = if causal { s + 1 } else { count }
+        soften(mut look[s * count..s * count + end])
+        for o in end..count { look[s * count + o] = 0.0 }
+    }
+    let said = zeros(count * each)
+    blame_inputs(v, each, look, count, mut said)
+    (Head { q: move q, k: move k, v: move v, look: move look }, move said)
+}
+
+/// Passes `error` back through `attend`, to `q`, `k` and `v`.
+priv fn attend_back(head: Head, error: [f32], by: Compass, each: u64, count: u64) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let v = zeros(count * each)
+    blame_weights(each, error, head.look, count, mut v)
+    let pull = zeros(count * count)
+    times(head.v, each, error, mut pull, count)
+    let share = 1.0 / std.f32.sqrt(each.to_f32())
+    for s in 0..count {
+        let look = head.look[s * count..(s + 1) * count]
+        let even = dot(look, pull[s * count..(s + 1) * count])
+        for o in 0..count { pull[s * count + o] = look[o] * (pull[s * count + o] - even) * share }
+    }
+    let q = zeros(count * each)
+    let k = zeros(count * each)
+    blame_inputs(head.k, each, pull, count, mut q)
+    blame_weights(each, head.q, pull, count, mut k)
+    turn(mut q, by, each / 2, -1.0)
+    turn(mut k, by, each / 2, -1.0)
+    (move q, move k, move v)
+}
+
+/// Average surprise at `next`, the letters that really followed. Adds to `slope` how much each weight caused.
+priv fn blame_transformer(model: Transformer, ids: [u64], next: [u64], by: Compass, mut slope: Vec<f32>, mut spare: Vec<Vec<f32>>) -> f64 {
+    let d = model.shape.width
+    let h = d * 2
+    let heads = model.shape.heads
+    let each = d / heads
+    let count = ids.len()
+    let kinds = model.letters.len()
+    let w: [f32] = model.weights
+    let pass = run_transformer(model, ids, by, mut spare)
+    let loss: f64 = 0.0
+    for s in 0..count {
+        soften(mut pass.scores[s * kinds..(s + 1) * kinds])
+        loss -= std.f64.ln(std.num.max(pass.scores[s * kinds + next[s]], 0.000000000001).to_f64())
+        pass.scores[s * kinds + next[s]] -= 1.0
+    }
+    scale(mut pass.scores, 1.0 / count.to_f32())
+
+    let last = model.spots(model.shape.layers).norm
+    let back = zeros(count * d)
+    let part = zeros(count * d)
+    let error = zeros(count * d)
+    blame_weights(d, pass.normed, pass.scores, count, mut slope[last + d..w.len()])
+    blame_inputs(w[last + d..w.len()], d, pass.scores, count, mut back)
+    norm_back(w[last..last + d], pass.x, pass.shrink, back, mut slope[last..last + d], mut error, count)
+
+    let l = model.shape.layers
+    while l > 0 {
+        l -= 1
+        let at = model.spots(l)
+        let t = try { pass.layers.pop()? } catch { _ => break }
+        // SwiGLU, backwards. `error` itself also goes around the layer.
+        let joined = blank(mut spare, count * h)
+        blame_weights(h, t.joined, error, count, mut slope[at.down..at.end])
+        blame_inputs(w[at.down..at.end], h, error, count, mut joined)
+        let gate = blank(mut spare, count * h)
+        for i in 0..count * h {
+            let o = t.open[i]
+            gate[i] = joined[i] * t.up[i] * (o + t.gate[i] * o * (1.0 - o))
+            joined[i] *= t.gate[i] * o
+        }
+        blame_weights(d, t.normed2, joined, count, mut slope[at.up..at.gate])
+        blame_weights(d, t.normed2, gate, count, mut slope[at.gate..at.down])
+        blame_inputs(w[at.up..at.gate], d, joined, count, mut back)
+        blame_inputs(w[at.gate..at.down], d, gate, count, mut part)
+        add_scaled(mut back, part, 1.0)
+        norm_back(w[at.norm2..at.up], t.x2, t.shrink2, back, mut slope[at.norm2..at.up], mut error, count)
+
+        // Attention, backwards.
+        let mixed = zeros(count * d)
+        blame_weights(d, t.mixed, error, count, mut slope[at.o..at.norm2])
+        blame_inputs(w[at.o..at.norm2], d, error, count, mut mixed)
+        let q = zeros(count * d)
+        let k = zeros(count * d)
+        let v = zeros(count * d)
+        for n in 0..heads {
+            let (hq, hk, hv) = attend_back(t.heads[n], take_head(mixed, d, each, n), by, each, count)
+            give_head(hq, mut q, d, each, n)
+            give_head(hk, mut k, d, each, n)
+            give_head(hv, mut v, d, each, n)
+        }
+        blame_weights(d, t.normed, q, count, mut slope[at.q..at.k])
+        blame_weights(d, t.normed, k, count, mut slope[at.k..at.v])
+        blame_weights(d, t.normed, v, count, mut slope[at.v..at.o])
+        blame_inputs(w[at.q..at.k], d, q, count, mut back)
+        blame_inputs(w[at.k..at.v], d, k, count, mut part)
+        add_scaled(mut back, part, 1.0)
+        blame_inputs(w[at.v..at.o], d, v, count, mut part)
+        add_scaled(mut back, part, 1.0)
+        norm_back(w[at.norm..at.q], t.x, t.shrink, back, mut slope[at.norm..at.q], mut error, count)
+        spare.push(move t.up)
+        spare.push(move t.gate)
+        spare.push(move t.open)
+        spare.push(move t.joined)
+        spare.push(move joined)
+        spare.push(move gate)
+    }
+    for s in 0..count { add_scaled(mut slope[ids[s] * d..(ids[s] + 1) * d], row(error, s, d), 1.0) }
+    loss / count.to_f64()
+}
+
+/// What one CPU core needs to study a passage by itself.
+priv struct Desk { slope: Vec<f32>, spare: Vec<Vec<f32>>, loss: f64 }
+
+/// Studies random passages of `text` on all CPU cores and returns the loss of each step. Lower is better.
+pub fn Transformer.train(mut model: Transformer, text: str, how: Study) -> Vec<f64> needs { std.tasks.Tasks }
+    requires text.len() > model.shape.window && how.batch > 0 {
+    let ids = model.read(text)
+    let long = model.shape.window
+    let desks: Vec<Desk> = []
+    for _ in 0..how.batch { desks.push(Desk { slope: zeros(model.weights.len()), spare: [], loss: 0.0 }) }
+    let mean = zeros(model.weights.len())
+    let spread = zeros(model.weights.len())
+    let losses: Vec<f64> = []
+    let warm = std.num.max(how.steps / 20, 1)
+    let by = compass(model.shape.width / model.shape.heads / 2, long)
+    for step in 0..how.steps {
+        std.tasks.par_for_chunks_mut(mut desks, 1, { b, mut desk =>
+            let at = std.rand.splitmix_word(how.seed + 2, step * how.batch + b) % (ids.len() - long)
+            desk[0].loss = blame_transformer(model, ids[at..at + long], ids[at + 1..at + long + 1], by, mut desk[0].slope, mut desk[0].spare)
+        })
+        let slope = std.mem.take(mut desks[0].slope)
+        let loss = desks[0].loss
+        for b in 1..how.batch {
+            loss += desks[b].loss
+            add_scaled(mut slope, desks[b].slope, 1.0)
+            clear(mut desks[b].slope)
+        }
+        losses.push(loss / how.batch.to_f64())
+        // One wild step may not throw the net off course.
+        let share = 1.0 / std.num.max(how.batch.to_f32(), std.f32.sqrt(dot(slope, slope)))
+        // Speeds up over the first steps, then slows to a tenth along a cosine.
+        let along = step.to_f64() / how.steps.to_f64()
+        let pace = if step < warm { (step + 1).to_f64() / warm.to_f64() } else { 0.55 + 0.45 * std.f64.cos(along * 3.14159265358979) }
+        adamw(mut model.weights, mut mean, mut spread, mut slope, share, how.rate * pace.to_f32(), how.decay, step + 1)
+        desks[0].slope = move slope
+    }
+    losses
+}
+
+/// Goes on from `start` for `count` letters. A letter outside plain English counts as two to four. Letters that weren't in
+/// the text given to `new` are read as the first one it knows, so give `new` everything it should ever read.
+pub fn Transformer.write(model: Transformer, start: str, count: u64, how: Taste = Taste {}) -> str requires start.len() > 0 && how.heat > 0.0 {
+    let ids = model.read(start)
+    let out: Vec<u8> = []
+    let kinds = model.letters.len()
+    let by = compass(model.shape.width / model.shape.heads / 2, model.shape.window)
+    let spare: Vec<Vec<f32>> = []
+    for n in 0..count {
+        let from = if ids.len() > model.shape.window { ids.len() - model.shape.window } else { 0 }
+        let pass = run_transformer(model, ids[from..ids.len()], by, mut spare)
+        let odds = pass.scores[pass.scores.len() - kinds..pass.scores.len()].to_vec()
+        for i in 0..kinds { odds[i] /= how.heat }
+        softmax(mut odds)
+        let left = unit(how.seed + 3, n).to_f32()
+        let pick: u64 = 0
+        while pick + 1 < kinds && left >= odds[pick] {
+            left -= odds[pick]
+            pick += 1
+        }
+        ids.push(pick)
+        out.push(model.letters[pick])
+    }
+    // The last letter may be cut in half.
+    let end = out.len()
+    while end > 0 && out.len() - end < 3 && out[end - 1] >= 128 && out[end - 1] < 192 { end -= 1 }
+    if end > 0 {
+        let first = out[end - 1]
+        let long: u64 = if first >= 240 { 4 } else if first >= 224 { 3 } else if first >= 192 { 2 } else { 1 }
+        if out.len() - end + 1 < long { out.truncate(end - 1) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The whole net as text, to keep in a file.
+pub fn Transformer.save(model: Transformer) -> str { std.json.encode(model) }
+
+pub fn Transformer.load(text: str) -> Transformer fails { std.json.Bad } { std.json.decode<Transformer>(text)? }

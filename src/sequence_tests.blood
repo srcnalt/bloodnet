@@ -1,0 +1,104 @@
+namespace bloodnet
+
+/// A decoder built from layers, with the weights of a ready-made `Transformer` of the same shape.
+priv fn stacked(from: Transformer) -> Model {
+    let shape = from.shape
+    let model = Model.new(1, shape.window, 1, 1)
+    model.embed(from.letters.len(), shape.width)
+    for _ in 0..shape.layers {
+        model.rms_norm()
+        model.attention(shape.heads)
+        model.skip(2)
+        model.rms_norm()
+        model.swiglu(shape.width * 2)
+        model.skip(2)
+    }
+    model.rms_norm()
+    model.linear(from.letters.len())
+    assert model.size() == from.size()
+    model.weights = from.weights.clone()
+    model
+}
+
+test "a transformer stacked from layers trains exactly like the ready-made one" {
+    let rhyme = "one for sorrow, two for joy, three for a girl, four for a boy. "
+    let ready = Transformer.new(rhyme, 1, width: 8, heads: 2, layers: 2, window: 8)
+    let model = stacked(ready)
+    let tokens: Vec<u64> = []
+    let bytes: [u8] = rhyme
+    for b in bytes { for i in 0..ready.letters.len() { if ready.letters[i] == b { tokens.push(i) } } }
+    let (a, b) = provide { std.tasks.PoolTasks } {
+        (ready.train(rhyme, steps: 20, batch: 2, rate: 0.03, decay: 0.5), model.train_next(tokens, steps: 20, batch: 2, rate: 0.03, decay: 0.5))
+    }
+    for i in 0..20 { assert std.f64.abs(a[i] - b[i]) < 0.0005 }
+    // The PyTorch twin ends here too.
+    assert std.f64.abs(b[19] - 2.593669) < 0.0005
+}
+
+/// Nudges weights by hand, with attention that sees the whole sequence.
+test "sequence slopes match hand-nudged weights" {
+    let model = Model.new(1, 5, 1, 3)
+    model.embed(6, 8)
+    model.attention(2, causal: false)
+    model.skip(1)
+    model.rms_norm()
+    model.swiglu(6)
+    model.linear(4)
+    model.average()
+    model.dense(3)
+    let input: Vec<f32> = [0.0, 5.0, 2.0, 2.0, 1.0]
+    let bench = bench_for(model, true)
+    run_model(model, input, mut bench, 0)
+    judge(mut bench, 1, 1, 1.0, 0.0)
+    blame_model(model, input, mut bench, 0)
+    for w in 0..model.size() {
+        if w % 3 != 0 { continue }
+        let losses: Vec<f64> = []
+        for way in [0.0025f32, -0.0025f32] {
+            let moved = model.clone()
+            moved.weights[w] += way
+            let spare = bench_for(moved, true)
+            run_model(moved, input, mut spare, 0)
+            judge(mut spare, 1, 1, 1.0, 0.0)
+            losses.push(spare.loss)
+        }
+        assert std.f64.abs(bench.slope[w].to_f64() - (losses[0] - losses[1]) / 0.005) < 0.002
+    }
+}
+
+test "an encoder learns whether two tokens in a sequence are equal" {
+    let inputs: Vec<f32> = []
+    let labels: Vec<u64> = []
+    for i in 0..400u64 {
+        let a = std.rand.splitmix_word(5, i * 2) % 4
+        let b = if i % 2 == 0 { a } else { (a + 1 + std.rand.splitmix_word(5, i * 2 + 1) % 3) % 4 }
+        inputs.push(a.to_f32())
+        inputs.push(b.to_f32())
+        labels.push(if a == b { 1 } else { 0 })
+    }
+    let data = Dataset { inputs: move inputs, labels: move labels, width: 2 }
+    let model = Model.new(1, 2, 1, 1)
+    model.embed(4, 16)
+    model.attention(2, causal: false)
+    model.skip(1)
+    model.rms_norm()
+    model.swiglu(32)
+    model.average()
+    model.dense(2)
+    provide { std.tasks.PoolTasks } { model.train(data, Course { epochs: 30, rate: 0.01 }) }
+    assert model.accuracy(data) > 0.99
+}
+
+test "next scores what follows, and a saved model says the same" {
+    let tokens: Vec<u64> = []
+    for i in 0..60u64 { tokens.push(i % 5) }
+    let model = Model.new(1, 6, 1, 1)
+    model.embed(5, 16)
+    model.attention(2)
+    model.skip(1)
+    model.linear(5)
+    provide { std.tasks.PoolTasks } { model.train_next(tokens, steps: 200, batch: 4, rate: 0.01) }
+    assert largest(model.next([1, 2])) == 3
+    assert largest(model.next([0, 1, 2, 3, 4, 0, 1, 2, 3])) == 4
+    assert Model.load(model.save())?.next([1, 2]) == model.next([1, 2])
+}

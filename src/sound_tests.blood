@@ -1,0 +1,99 @@
+namespace bloodnet
+
+priv fn push_little(mut file: Vec<u8>, v: u64, n: u64) { for i in 0..n { file.push(((v >> (i * 8)) & 255).to_u8()) } }
+
+/// A WAV file with these 16-bit samples, already as unsigned words, and an extra chunk that readers must skip.
+priv fn wav(words: [u64], channels: u64, rate: u64) -> Vec<u8> {
+    let file: Vec<u8> = []
+    for b in b"RIFF" { file.push(b) }
+    push_little(mut file, 0, 4)
+    for b in b"WAVEfmt " { file.push(b) }
+    push_little(mut file, 16, 4)
+    push_little(mut file, 1, 2)
+    push_little(mut file, channels, 2)
+    push_little(mut file, rate, 4)
+    push_little(mut file, rate * channels * 2, 4)
+    push_little(mut file, channels * 2, 2)
+    push_little(mut file, 16, 2)
+    for b in b"LIST" { file.push(b) }
+    push_little(mut file, 3, 4)
+    push_little(mut file, 0, 4)
+    for b in b"data" { file.push(b) }
+    push_little(mut file, words.len() * 2, 4)
+    for w in words { push_little(mut file, w, 2) }
+    file
+}
+
+test "reads WAV files, and mixes stereo into one" {
+    let one = Sound.from_wav(wav([0, 16384, 49152, 32768], 1, 8000))?
+    assert one.rate == 8000
+    assert one.samples == [0.0, 0.5, -0.5, -1.0]
+    let two = Sound.from_wav(wav([16384, 0, 49152, 16384], 2, 44100))?
+    assert two.samples == [0.25, 0.0]
+}
+
+test "refuses files that aren't plain WAV" {
+    let good = wav([1, 2, 3], 1, 8000)
+    let bad = good.clone()
+    bad[20] = 3
+    let empty: Vec<u8> = []
+    let files: Vec<Vec<u8>> = [empty, b"RIFF....WAVE".to_vec(), bad, good[0..30].to_vec(), b"ID3 not a wav file at all".to_vec()]
+    for file in files {
+        let refused = try {
+            Sound.from_wav(file)?
+            false
+        } catch { _ => true }
+        assert refused
+    }
+}
+
+/// The band that lights up most for a pure note.
+priv fn brightest(hertz: f64) -> u64 {
+    let sound = Sound { samples: [], rate: 8000 }
+    for i in 0..4000 { sound.samples.push(std.f64.sin(6.28318530717959 * hertz * i.to_f64() / 8000.0).to_f32()) }
+    let picture = sound.picture(10, 24)
+    assert picture.len() == 240
+    let best: u64 = 0
+    for b in 0..24 { if picture[5 * 24 + b] > picture[5 * 24 + best] { best = b } }
+    best
+}
+
+test "the same note looks the same in files of different quality" {
+    let pictures: Vec<Vec<f32>> = []
+    for rate in [16000u64, 48000] {
+        let sound = Sound { samples: [], rate }
+        for i in 0..rate / 2 { sound.samples.push(std.f64.sin(6.28318530717959 * 1000.0 * i.to_f64() / rate.to_f64()).to_f32()) }
+        pictures.push(sound.picture(10, 24))
+    }
+    let best: Vec<u64> = []
+    for p in 0..2 { best.push(largest(pictures[p][5 * 24..6 * 24])) }
+    assert best[0] == best[1]
+}
+
+test "a higher note lights up a higher band" {
+    // Band centres sit at mel(4000) / 25 * (band + 1).
+    let notes: Vec<(f64, u64)> = [(300.0, 4), (1000.0, 11), (3000.0, 21)]
+    for (hertz, band) in notes {
+        let got = brightest(hertz)
+        assert got + 1 >= band && got <= band + 1
+    }
+    assert brightest(300.0) < brightest(1000.0) && brightest(1000.0) < brightest(3000.0)
+}
+
+test "the wave splitter agrees with the slow way" {
+    let re: Vec<f64> = []
+    for i in 0..32 { re.push(unit(3, i) - 0.5) }
+    let im = Vec.filled<f64>(32, 0.0)
+    let signal = re.clone()
+    waves(mut re, mut im)
+    for k in 0..32 {
+        let a: f64 = 0.0
+        let b: f64 = 0.0
+        for i in 0..32 {
+            let angle = -6.28318530717959 * (k * i).to_f64() / 32.0
+            a += signal[i] * std.f64.cos(angle)
+            b += signal[i] * std.f64.sin(angle)
+        }
+        assert std.f64.abs(a - re[k]) < 0.000001 && std.f64.abs(b - im[k]) < 0.000001
+    }
+}

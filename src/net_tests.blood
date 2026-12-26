@@ -1,0 +1,83 @@
+namespace bloodnet
+
+test "learns XOR, which no single layer can" {
+    let data = Dataset.new(2)
+    data.add([0.0, 0.0], 0)
+    data.add([0.0, 1.0], 1)
+    data.add([1.0, 0.0], 1)
+    data.add([1.0, 1.0], 0)
+    let net = Net.new([2, 16, 2], 1)
+    let losses = net.train(data, epochs: 400, batch: 4, rate: 0.1)
+    assert net.accuracy(data) == 1.0
+    assert losses[399] < 0.05
+}
+
+/// The number comes from the same net in PyTorch, with momentum 0.9.
+test "learns the same as its twin in PyTorch" {
+    let data = Dataset.new(2)
+    data.add([0.0, 0.0], 0)
+    data.add([0.0, 1.0], 1)
+    data.add([1.0, 0.0], 1)
+    data.add([1.0, 1.0], 0)
+    let net = Net.new([2, 16, 2], 1)
+    let losses = net.train(data, epochs: 50, batch: 4, rate: 0.1)
+    assert std.f64.abs(losses[49] - 0.035326) < 0.0001
+}
+
+/// Nudges a weight by hand and checks that the loss moves as much as the net said it would.
+test "slopes match a hand-nudged weight" {
+    let input: Vec<f32> = [0.3, -0.7, 0.9]
+    let net = Net.new([3, 5, 4], 7)
+    let one = Dataset.new(3)
+    one.add(input, 2)
+    let checked: u64 = 0
+    for l in 0..2u64 {
+        for w in 0..net.layers[l].weights.len() {
+            let trained = net.clone()
+            trained.train(one, epochs: 1, batch: 1, rate: 1.0, momentum: 0.0)
+            let claimed = (net.layers[l].weights[w] - trained.layers[l].weights[w]).to_f64()
+            let up = net.clone()
+            let down = net.clone()
+            up.layers[l].weights[w] += 0.01
+            down.layers[l].weights[w] -= 0.01
+            let measured = (loss_of(up, input, 2) - loss_of(down, input, 2)) / 0.02
+            assert std.f64.abs(claimed - measured) < 0.002
+            checked += 1
+        }
+    }
+    assert checked == 35
+}
+
+priv fn loss_of(net: Net, input: [f32], label: u64) -> f64 { -std.f64.ln(net.probabilities(input)[label].to_f64()) }
+
+test "a saved net loads back the same" {
+    let net = Net.new([3, 5, 4], 7)
+    let back = Net.load(net.save())?
+    let input: Vec<f32> = [0.3, -0.7, 0.9]
+    assert back.probabilities(input) == net.probabilities(input)
+}
+
+test "the fast loops agree with plain ones" (seed: u64, mut random: std.Tape) {
+    let n = random.pick(80)
+    let a: Vec<f32> = []
+    let b: Vec<f32> = []
+    let plain: f32 = 0.0
+    for i in 0..n {
+        a.push(random.pick(9).to_f32() - 4.0)
+        b.push(random.pick(9).to_f32() - 4.0)
+        plain += a[i] * b[i]
+    }
+    assert dot(a, b) == plain
+    let sum = b.clone()
+    add_scaled(mut sum, a, 2.0)
+    for i in 0..n { assert sum[i] == b[i] + 2.0 * a[i] }
+    assert dot4(a, b, a, b, a) == (dot(a, b), dot(a, a), dot(a, b), dot(a, a))
+    let mixed = b.clone()
+    add_scaled4(mut mixed, a, 1.0, a, 2.0, b, 3.0, a, -1.0)
+    for i in 0..n { assert mixed[i] == 4.0 * b[i] + 2.0 * a[i] }
+}
+
+test "a CSV line of the wrong length is refused" {
+    let line = try { let _ = Dataset.from_csv("1,2,0\n1,0\n", 2)?; 0 } catch { BadLine { line } => line }
+    assert line == 2
+}

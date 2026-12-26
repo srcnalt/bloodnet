@@ -1,0 +1,399 @@
+/// Training on the graphics card, through the OpenCL that comes with its driver.
+namespace bloodnet
+
+/// The bridge in `gpu.c`.
+pub extern service GpuDriver {
+    fn open(source: [u8], mut message: [u8]) -> i32 = "bloodnet_gpu_open";
+    fn buffer(size: u64) -> u64 = "bloodnet_gpu_buffer";
+    fn free(buffer: u64) = "bloodnet_gpu_free";
+    fn write(buffer: u64, at: u64, from: [f32]) = "bloodnet_gpu_write";
+    fn write_ints(buffer: u64, at: u64, from: [i32]) = "bloodnet_gpu_write_ints";
+    fn read(buffer: u64, at: u64, mut to: [f32]) = "bloodnet_gpu_read";
+    fn run(name: [u8], buffers: [u64], whole: [i32], part: [f32], sizes: [u64]) = "bloodnet_gpu_run";
+    fn flush() = "bloodnet_gpu_flush";
+    fn wait(mut message: [u8]) -> i32 = "bloodnet_gpu_wait";
+}
+
+/// No graphics card that can do this, or something went wrong on it.
+@derive(Eq, Show)
+pub struct NoGpu { why: str }
+
+priv fn read_message(message: [u8]) -> str {
+    let end: u64 = 0
+    while end < message.len() && message[end] != 0 { end += 1 }
+    str.from_utf8_lossy(message[0..end])
+}
+
+/// The name of the graphics card, ready to work.
+pub fn gpu_name() -> str needs { GpuDriver } fails { NoGpu } {
+    let message = Vec.filled<u8>(4000, 0)
+    let bad = GpuDriver.open(std.bytes.of_str("$GPU_HEAD${GPU_BLOCKS.replace("@L", "4")}${GPU_BLOCKS.replace("@L", "8")}$GPU_LAYERS"), mut message)
+    let text = read_message(message)
+    if bad != 0 { fail NoGpu { why: text } }
+    text
+}
+
+/// Waits for the card and tells if all went well.
+priv fn settle_gpu() needs { GpuDriver } fails { NoGpu } {
+    let message = Vec.filled<u8>(4000, 0)
+    if GpuDriver.wait(mut message) != 0 { fail NoGpu { why: read_message(message) } }
+}
+
+/// What the kernels need to know about a layer.
+priv fn shape_of(p: Part, count: u64) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for v in [p.high, p.wide, p.deep, p.out_high, p.out_wide, p.out_deep, p.size_high, p.size_wide, p.step_high, p.step_wide, p.at, count] { out.push(v.to_i32()) }
+    out
+}
+
+/// Everything a model needs on the card. Buffers are never moved, so the numbers stay good until `close`.
+priv struct Rig {
+    batch: u64,
+    x: u64, order: u64, losses: u64,
+    outs: Vec<u64>, errors: Vec<u64>, stats: Vec<u64>, usual: Vec<u64>,
+    weights: u64, slope: u64, mean: u64, spread: u64, piece: u64,
+    all: Vec<u64>,
+}
+
+priv fn room(mut rig: Rig, numbers: u64) -> u64 needs { GpuDriver } {
+    let b = GpuDriver.buffer(std.num.max(numbers, 1) * 4)
+    rig.all.push(b)
+    b
+}
+
+priv fn close(rig: Rig) needs { GpuDriver } { for b in rig.all { GpuDriver.free(b) } }
+
+/// How many pieces the sum over a batch is cut into, so the whole card has something to do.
+priv fn shares_of(p: Part, count: u64) -> u64 {
+    let inputs = p.size_high * p.size_wide * p.deep
+    let groups = (inputs + 64) / 64 * ((p.out_deep + 31) / 32)
+    let rows = count * p.out_high * p.out_wide
+    std.num.max(std.num.min(std.num.min(3000 / groups + 1, rows / 64), 67108864 / ((inputs + 1) * p.out_deep)), 1)
+}
+
+priv fn rig_for(model: Model, batch: u64, examples: u64, learns: bool) -> Rig needs { GpuDriver } {
+    let rig = Rig { batch, x: 0, order: 0, losses: 0, outs: [], errors: [], stats: [], usual: [], weights: 0, slope: 0, mean: 0, spread: 0, piece: 0, all: [] }
+    rig.x = room(mut rig, batch * model.high * model.wide * model.deep)
+    rig.order = room(mut rig, examples)
+    rig.losses = room(mut rig, examples)
+    rig.weights = room(mut rig, model.size())
+    let most: u64 = 1
+    for p in model.parts {
+        let out = room(mut rig, batch * out_len(p))
+        rig.outs.push(out)
+        let error = if learns { room(mut rig, batch * out_len(p)) } else { 0 }
+        rig.errors.push(error)
+        let stats = if p.kind == .Norm { room(mut rig, batch * p.deep / team_of(p.deep) * 2) } else if p.kind == .Batch && learns { room(mut rig, 2 * p.deep) } else { 0 }
+        rig.stats.push(stats)
+        let usual = if p.kind == .Batch && learns { room(mut rig, 2 * p.deep) } else { 0 }
+        if usual > 0 { GpuDriver.write(usual, 0, model.weights[p.at + 2 * p.deep..p.at + 4 * p.deep]) }
+        rig.usual.push(usual)
+        if p.kind == .Conv || p.kind == .Dense {
+            let q = as_conv(p)
+            most = std.num.max(most, shares_of(q, batch) * (q.size_high * q.size_wide * q.deep + 1) * q.out_deep)
+        }
+        if p.kind == .Batch { most = std.num.max(most, 512 * p.deep) }
+        if p.kind == .Norm { most = std.num.max(most, batch * 2 * p.deep) }
+    }
+    if learns {
+        rig.piece = room(mut rig, most)
+        let nothing = zeros(model.size())
+        rig.slope = room(mut rig, model.size())
+        rig.mean = room(mut rig, model.size())
+        rig.spread = room(mut rig, model.size())
+        for b in [rig.slope, rig.mean, rig.spread] { GpuDriver.write(b, 0, nothing) }
+    }
+    GpuDriver.write(rig.weights, 0, model.weights)
+    rig
+}
+
+/// A dense layer is a window of 1 x 1 over a picture of 1 x 1 with everything in its channels.
+priv fn as_conv(p: Part) -> Part {
+    if p.kind == .Conv { return p }
+    Part { high: 1, wide: 1, deep: in_len(p), ..p }
+}
+
+priv fn halves(v: u64) -> (i32, i32) {
+    let low = v % 4294967296
+    ((if low >= 2147483648 { low.to_i64() - 4294967296 } else { low.to_i64() }).to_i32(), (v / 4294967296).to_i32())
+}
+
+/// Starts one of the big kernels for `rows` x `cols` results, with wide groups if there's enough to do for them.
+priv fn multiply(narrow: [u8], wide: [u8], buffers: [u64], shape: [i32], rows: u64, cols: u64, shares: u64) needs { GpuDriver } {
+    let lanes: u64 = if cols > 32 { 8 } else { 4 }
+    GpuDriver.run(if cols > 32 { wide } else { narrow }, buffers, shape, [], [(rows + 63) / 64 * 8, (cols + lanes * 8 - 1) / (lanes * 8) * lanes, shares, 8, lanes, 1])
+}
+
+/// Runs the `count` examples in `rig.x` through every layer. `luck` belongs to the first of them, 0 silences nothing.
+priv fn run_on_gpu(model: Model, rig: Rig, count: u64, luck: u64) needs { GpuDriver } {
+    for l in 0..model.parts.len() {
+        let p = model.parts[l]
+        let x = if l == 0 { rig.x } else { rig.outs[l - 1] }
+        let out = rig.outs[l]
+        let n = count * out_len(p)
+        match p.kind {
+            .Conv | .Dense => {
+                let q = as_conv(p)
+                multiply(b"conv4", b"conv8", [x, rig.weights, out], shape_of(q, count), count * q.out_high * q.out_wide, q.out_deep, 1)
+            }
+            .Relu => GpuDriver.run(b"relu", [x, out], [], [], [n, 0]),
+            .Pool => GpuDriver.run(b"pool", [x, out], shape_of(p, count), [], [p.deep, p.out_high * p.out_wide, count, 0, 0, 0]),
+            .Average => GpuDriver.run(b"average", [x, out], [(p.high * p.wide).to_i32(), p.deep.to_i32()], [], [p.deep, count, 0, 0]),
+            .Drop => if luck > 0 {
+                let (low, high) = halves(luck + l)
+                GpuDriver.run(b"drop", [x, out], [out_len(p).to_i32(), low, high], [p.chance], [out_len(p), count, 0, 0])
+            } else { GpuDriver.run(b"same", [x, out], [], [], [n, 0]) },
+            .Norm => {
+                let team = team_of(p.deep)
+                GpuDriver.run(b"norm", [x, rig.weights, out, rig.stats[l]], [(p.high * p.wide).to_i32(), p.deep.to_i32(), team.to_i32(), p.at.to_i32()], [], [count * 256, p.deep / team, 256, 1])
+            }
+            .Skip => GpuDriver.run(b"plus", [x, rig.outs[p.at], out], [], [], [n, 0]),
+            .Batch => {
+                let rows = count * p.high * p.wide
+                let deep = p.deep.to_i32()
+                // One example can't be compared to others, so it gets compared to what's usual.
+                let (found, from) = if luck > 0 { (rig.stats[l], 0i32) } else { (rig.weights, (p.at + 2 * p.deep).to_i32()) }
+                if luck > 0 {
+                    let shares = std.num.min(rows, 256)
+                    for squared in 0..2 {
+                        GpuDriver.run(b"batch_sum", [x, found, rig.piece], [rows.to_i32(), deep, shares.to_i32(), squared.to_i32()], [], [p.deep, shares, 0, 0])
+                        GpuDriver.run(b"batch_total", [rig.piece, found], [rows.to_i32(), deep, shares.to_i32(), squared.to_i32()], [], [p.deep, 0])
+                    }
+                }
+                GpuDriver.run(b"batch_even", [x, rig.weights, found, out], [deep, p.at.to_i32(), from], [], [n, 0])
+            }
+            .Embed | .Attention | .Rms | .Linear | .Swiglu => {}
+        }
+    }
+}
+
+/// Passes the blame in the last `errors` back down and leaves the sum over the batch in `slope`.
+priv fn blame_on_gpu(model: Model, rig: Rig, count: u64, luck: u64) needs { GpuDriver } {
+    let l = model.parts.len()
+    while l > 0 {
+        l -= 1
+        let p = model.parts[l]
+        let x = if l == 0 { rig.x } else { rig.outs[l - 1] }
+        let error = rig.errors[l]
+        let n = count * in_len(p)
+        if p.kind == .Conv || p.kind == .Dense {
+            let q = as_conv(p)
+            let shares = shares_of(q, count)
+            let long = (q.size_high * q.size_wide * q.deep + 1) * q.out_deep
+            let shape = shape_of(q, count)
+            shape.push(shares.to_i32())
+            multiply(b"conv_slope4", b"conv_slope8", [x, error, rig.piece], shape, q.size_high * q.size_wide * q.deep + 1, q.out_deep, shares)
+            GpuDriver.run(b"gather", [rig.piece, rig.slope], [p.at.to_i32(), long.to_i32(), shares.to_i32()], [], [(long + 255) / 256 * 256, 256])
+        }
+        if p.kind == .Norm {
+            let team = team_of(p.deep)
+            let below = if l > 0 { rig.errors[l - 1] } else { rig.x }
+            GpuDriver.run(b"norm_back", [error, x, rig.weights, rig.stats[l], below, rig.piece], [(p.high * p.wide).to_i32(), p.deep.to_i32(), team.to_i32(), p.at.to_i32()], [], [count * 256, p.deep / team, 256, 1])
+            GpuDriver.run(b"gather", [rig.piece, rig.slope], [p.at.to_i32(), (2 * p.deep).to_i32(), count.to_i32()], [], [(2 * p.deep + 255) / 256 * 256, 256])
+        }
+        let rows = count * p.high * p.wide
+        if p.kind == .Batch {
+            let shares = std.num.min(rows, 256)
+            GpuDriver.run(b"batch_blame", [error, x, rig.stats[l], rig.piece], [rows.to_i32(), p.deep.to_i32(), shares.to_i32()], [], [p.deep, shares, 0, 0])
+            GpuDriver.run(b"gather", [rig.piece, rig.slope], [p.at.to_i32(), (2 * p.deep).to_i32(), shares.to_i32()], [], [(2 * p.deep + 255) / 256 * 256, 256])
+        }
+        if l == 0 { continue }
+        let below = rig.errors[l - 1]
+        match p.kind {
+            .Conv | .Dense => {
+                let q = as_conv(p)
+                multiply(b"conv_back4", b"conv_back8", [error, rig.weights, below], shape_of(q, count), count * q.high * q.wide, q.deep, 1)
+            }
+            .Relu => GpuDriver.run(b"relu_back", [error, x, below], [], [], [n, 0]),
+            .Pool => GpuDriver.run(b"pool_back", [error, x, rig.outs[l], below], shape_of(p, count), [], [p.deep, p.high * p.wide, count, 0, 0, 0]),
+            .Average => GpuDriver.run(b"average_back", [error, below], [(p.high * p.wide).to_i32(), p.deep.to_i32()], [], [p.deep, p.high * p.wide, count, 0, 0, 0]),
+            .Drop => if luck > 0 {
+                let (low, high) = halves(luck + l)
+                GpuDriver.run(b"drop", [error, below], [in_len(p).to_i32(), low, high], [p.chance], [in_len(p), count, 0, 0])
+            } else { GpuDriver.run(b"same", [error, below], [], [], [n, 0]) },
+            .Norm => {}
+            .Batch => GpuDriver.run(b"batch_back", [error, x, rig.weights, rig.stats[l], rig.slope, below], [rows.to_i32(), p.deep.to_i32(), p.at.to_i32()], [], [n, 0]),
+            .Skip => GpuDriver.run(b"same", [error, below], [], [], [n, 0]),
+            .Embed | .Attention | .Rms | .Linear | .Swiglu => {}
+        }
+        for k in l + 1..model.parts.len() {
+            if model.parts[k].kind == .Skip && model.parts[k].at + 1 == l { GpuDriver.run(b"plus", [below, rig.errors[k], below], [], [], [n, 0]) }
+        }
+    }
+}
+
+/// `train` on the graphics card. It gives the same results, only sooner for anything but tiny models.
+pub fn Model.train_on_gpu(mut model: Model, data: Dataset, how: Course) -> Vec<f64> needs { GpuDriver } fails { NoGpu }
+    requires data.width == model.high * model.wide * model.deep && data.len() > 0 && how.batch > 0 {
+    // The layers for sequences only run on the CPU so far.
+    for p in model.parts { assert !for_sequences(p) }
+    // Labels count from 0.
+    for label in data.labels { assert label < model.outputs() }
+    let labels: Vec<i32> = []
+    for l in data.labels { labels.push(l.to_i32()) }
+    study_on_gpu(mut model, data.inputs, labels, [], how)?
+}
+
+/// `fit` on the graphics card.
+pub fn Model.fit_on_gpu(mut model: Model, inputs: [f32], wanted: [f32], how: Course) -> Vec<f64> needs { GpuDriver } fails { NoGpu }
+    requires wanted.len() > 0 && how.batch > 0 && inputs.len() / (model.high * model.wide * model.deep) == wanted.len() / model.outputs() {
+    // The layers for sequences only run on the CPU so far.
+    for p in model.parts { assert !for_sequences(p) }
+    study_on_gpu(mut model, inputs, [], wanted, how)?
+}
+
+/// Copies numbers over in pieces, so the driver never needs a second copy of all of them.
+priv fn send(buffer: u64, numbers: [f32]) needs { GpuDriver } {
+    let at: u64 = 0
+    while at < numbers.len() {
+        let end = std.num.min(at + 16777216, numbers.len())
+        GpuDriver.write(buffer, at, numbers[at..end])
+        at = end
+    }
+}
+
+/// Copies the examples `picks` over, one after another.
+priv fn send_some(buffer: u64, inputs: [f32], width: u64, picks: [u64]) needs { GpuDriver } {
+    let at_once = std.num.max(4194304 / width, 1)
+    let pile: Vec<f32> = zeros(std.num.min(at_once, picks.len()) * width)
+    let sent: u64 = 0
+    while sent < picks.len() {
+        let many = std.num.min(at_once, picks.len() - sent)
+        for i in 0..many { copy(mut pile[i * width..(i + 1) * width], inputs[picks[sent + i] * width..(picks[sent + i] + 1) * width]) }
+        GpuDriver.write(buffer, sent * width, pile[0..many * width])
+        sent += many
+    }
+}
+
+priv fn study_on_gpu(mut model: Model, inputs: [f32], labels: [i32], wanted: [f32], how: Course) -> Vec<f64> needs { GpuDriver } fails { NoGpu } {
+    let _ = gpu_name()?
+    let width = model.high * model.wide * model.deep
+    let count = inputs.len() / width
+    let rig = rig_for(model, how.batch, count, true)
+    // Data that's too big for the card goes over a block at a time, already shuffled.
+    let most = std.num.max(how.room / (width * 4) / how.batch, 1) * how.batch
+    let whole = count <= most
+    let data = room(mut rig, if whole { inputs.len() } else { most * width })
+    let place = if whole { rig.order } else { room(mut rig, count) }
+    if whole { send(data, inputs) } else {
+        let places: Vec<i32> = []
+        for i in 0..count { places.push((i % most).to_i32()) }
+        GpuDriver.write_ints(place, 0, places)
+    }
+    let goal = room(mut rig, if labels.len() > 0 { count } else { wanted.len() })
+    if labels.len() > 0 { GpuDriver.write_ints(goal, 0, labels) } else { send(goal, wanted) }
+    let order: Vec<u64> = []
+    for i in 0..count { order.push(i) }
+    let losses: Vec<f64> = []
+    let each = zeros(count)
+    let draws: u64 = 0
+    let step: u64 = 0
+    let steps = how.epochs * ((count + how.batch - 1) / how.batch)
+    let warm = std.num.max(steps / 20, 1)
+    let last = model.parts.len() - 1
+    let outputs = model.outputs().to_i32()
+    for _ in 0..how.epochs {
+        shuffle(mut order, how.seed + 1, mut draws)
+        let picks: Vec<i32> = []
+        for i in order { picks.push(i.to_i32()) }
+        GpuDriver.write_ints(rig.order, 0, picks)
+        let start: u64 = 0
+        while start < count {
+            let many = std.num.min(how.batch, count - start)
+            let luck = luck_of(how, step, 0)
+            let (low, high) = halves(luck)
+            if !whole && start % most == 0 { send_some(data, inputs, width, order[start..std.num.min(start + most, count)]) }
+            GpuDriver.run(b"pick", [data, place, rig.x],
+                [model.high.to_i32(), model.wide.to_i32(), model.deep.to_i32(), start.to_i32(), many.to_i32(), if how.flip { 1 } else { 0 }, how.shift.to_i32(), low, high], [how.zoom, how.colour, how.mix], [model.high * model.wide, many, 0, 0])
+            run_on_gpu(model, rig, many, luck)
+            let told = [rig.outs[last], goal, rig.order, rig.errors[last], rig.losses]
+            if labels.len() > 0 { GpuDriver.run(b"judge", told, [outputs, start.to_i32(), many.to_i32(), model.high.to_i32(), model.wide.to_i32(), low, high], [how.mix, how.smooth], [many, 0]) }
+            else { GpuDriver.run(b"measure", told, [outputs, start.to_i32()], [], [many, 0]) }
+            blame_on_gpu(model, rig, many, luck)
+            let pace = pace_at(step, steps, warm)
+            step += 1
+            let (first, second) = warm_up(step)
+            GpuDriver.run(b"adamw", [rig.weights, rig.mean, rig.spread, rig.slope], [], [1.0 / many.to_f32(), how.rate * pace, how.decay, first, second], [model.size(), 0])
+            for l in 0..model.parts.len() {
+                let p = model.parts[l]
+                if p.kind == .Batch { GpuDriver.run(b"batch_keep", [rig.weights, rig.usual[l], rig.stats[l]], [(p.at + 2 * p.deep).to_i32()], [FRESH * (many.to_f32() / how.batch.to_f32())], [2 * p.deep, 0]) }
+            }
+            if step % 8 == 0 { GpuDriver.flush() }
+            start += many
+        }
+        GpuDriver.read(rig.losses, 0, mut each)
+        let loss: f64 = 0.0
+        for v in each { loss += v.to_f64() }
+        losses.push(loss / count.to_f64())
+    }
+    GpuDriver.read(rig.weights, 0, mut model.weights)
+    let done = try {
+        settle_gpu()?
+        ""
+    } catch { NoGpu { why } => why }
+    close(rig)
+    if !done.is_empty() { fail NoGpu { why: done } }
+    losses
+}
+
+/// `accuracy` on the graphics card. With more than one of the `looks`, it averages the odds of several views of each
+/// photo: as it is, mirrored, then the middle 90% and its mirror image, the middle 80%, and so on.
+pub fn Model.accuracy_on_gpu(model: Model, data: Dataset, looks: u64 = 1) -> f64 needs { GpuDriver } fails { NoGpu }
+    requires data.width == model.high * model.wide * model.deep && data.len() > 0 && looks > 0 && looks <= 10 {
+    // The layers for sequences only run on the CPU so far.
+    for p in model.parts { assert !for_sequences(p) }
+    let _ = gpu_name()?
+    let batch: u64 = 64
+    let rig = rig_for(model, batch, 1, false)
+    let classes = model.outputs()
+    let scores = zeros(batch * classes)
+    let right: u64 = 0
+    let start: u64 = 0
+    while start < data.len() {
+        let many = std.num.min(batch, data.len() - start)
+        let odds = zeros(batch * classes)
+        for look in 0..looks {
+            if look == 0 {
+                GpuDriver.write(rig.x, 0, data.inputs[start * data.width..(start + many) * data.width])
+            } else {
+                let views = zeros(many * data.width)
+                for b in 0..many { look_again(data.input(start + b), mut views[b * data.width..(b + 1) * data.width], model, look) }
+                GpuDriver.write(rig.x, 0, views)
+            }
+            run_on_gpu(model, rig, many, 0)
+            GpuDriver.read(rig.outs[model.parts.len() - 1], 0, mut scores)
+            for b in 0..many { softmax(mut scores[b * classes..(b + 1) * classes]) }
+            add(mut odds, scores)
+        }
+        for b in 0..many { if largest(odds[b * classes..(b + 1) * classes]) == data.labels[start + b] { right += 1 } }
+        start += many
+    }
+    let done = try {
+        settle_gpu()?
+        ""
+    } catch { NoGpu { why } => why }
+    close(rig)
+    if !done.is_empty() { fail NoGpu { why: done } }
+    right.to_f64() / data.len().to_f64()
+}
+
+/// Another view of a photo: every second one is mirrored, and every two they move 10% closer to the middle.
+priv fn look_again(from: [f32], mut to: [f32], model: Model, look: u64) {
+    let size = 1.0 - (look / 2).to_f32() * 0.1
+    let edge = (1.0 - size) / 2.0
+    let h = if model.high == 1 { 1.0 } else { size }
+    let top = if model.high == 1 { 0.0 } else { edge * model.high.to_f32() }
+    let left = edge * model.wide.to_f32()
+    let deep = model.deep
+    for y in 0..model.high {
+        let (y0, y1, fy) = between(top + (y.to_f32() + 0.5) * h - 0.5, model.high)
+        for z in 0..model.wide {
+            let (z0, z1, fz) = between(left + ((if look % 2 == 1 { model.wide - 1 - z } else { z }).to_f32() + 0.5) * size - 0.5, model.wide)
+            for d in 0..deep {
+                let up = from[(y0 * model.wide + z0) * deep + d] * (1.0 - fz) + from[(y0 * model.wide + z1) * deep + d] * fz
+                let down = from[(y1 * model.wide + z0) * deep + d] * (1.0 - fz) + from[(y1 * model.wide + z1) * deep + d] * fz
+                to[(y * model.wide + z) * deep + d] = up * (1.0 - fy) + down * fy
+            }
+        }
+    }
+}

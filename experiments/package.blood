@@ -1,0 +1,5 @@
+Package {
+    name: "bloodnet-experiments"
+    version: "0.5.0"
+    deps: [Dep { name: "bloodnet", source: .Path { path: ".." }, caps: [.Scheduler], allow_ffi: true }]
+}

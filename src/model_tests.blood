@@ -1,0 +1,252 @@
+namespace bloodnet
+
+/// Nudges every weight by hand and checks that the loss moves as much as the model said it would.
+priv fn check_slopes(model: Model, label: Option<u64>) {
+    let input: Vec<f32> = []
+    for i in 0..model.high * model.wide * model.deep { input.push((unit(9, i) * 2.0 - 1.0).to_f32()) }
+    let wanted: Vec<f32> = []
+    for i in 0..model.outputs() { wanted.push(unit(5, i).to_f32()) }
+    let bench = bench_for(model, true)
+    let loss = attempt(model, input, label, wanted, mut bench)
+    assert loss > 0.0
+    blame_model(model, input, mut bench, 77)
+    let off: u64 = 0
+    for w in 0..model.size() {
+        let up = model.clone()
+        let down = model.clone()
+        up.weights[w] += 0.001
+        down.weights[w] -= 0.001
+        let spare = bench_for(model, true)
+        let measured = (attempt(up, input, label, wanted, mut spare) - attempt(down, input, label, wanted, mut spare)) / 0.002
+        if std.f64.abs(bench.slope[w].to_f64() - measured) > 0.003 { off += 1 }
+    }
+    // A nudge can tip a number over zero in `relu` or change which one `pool` keeps. That's rare.
+    assert off * 50 <= model.size()
+}
+
+priv fn attempt(model: Model, input: [f32], label: Option<u64>, wanted: [f32], mut bench: Bench) -> f64 {
+    bench.loss = 0.0
+    run_model(model, input, mut bench, 77)
+    match label {
+        .Some(l) => judge(mut bench, l, l, 1.0, 0.1),
+        .None => measure(mut bench, wanted),
+    }
+    bench.loss
+}
+
+test "photo slopes match hand-nudged weights" {
+    let model = Model.new(8, 6, 2, 3)
+    model.conv(3, 3)
+    model.relu()
+    model.pool(2)
+    model.conv(4, 3, 2)
+    model.relu()
+    model.average()
+    model.dense(3)
+    check_slopes(model, .Some(2))
+}
+
+test "sound slopes match hand-nudged weights" {
+    let model = Model.new(1, 45, 1, 4)
+    model.conv(4, 5)
+    model.relu()
+    model.pool(3)
+    model.conv(3, 3, 2)
+    model.drop(0.3)
+    model.dense(2)
+    check_slopes(model, .None)
+}
+
+test "normalizing and skipping slopes match hand-nudged weights" {
+    let model = Model.new(6, 6, 2, 6)
+    model.conv(16, 3)
+    model.norm()
+    model.relu()
+    model.conv(16, 3)
+    model.norm()
+    model.skip(3)
+    model.average()
+    model.dense(3)
+    check_slopes(model, .Some(1))
+    let small = Model.new(5, 5, 3, 7)
+    small.norm()
+    small.conv(3, 3)
+    small.skip(1)
+    small.dense(2)
+    check_slopes(small, .None)
+}
+
+test "smooth layers match hand-nudged weights exactly" {
+    let model = Model.new(7, 7, 1, 5)
+    model.conv(3, 5, 3)
+    model.conv(2, 3)
+    model.dense(4)
+    let input: Vec<f32> = []
+    for i in 0..49 { input.push(unit(9, i).to_f32()) }
+    let bench = bench_for(model, true)
+    attempt(model, input, .Some(1), [], mut bench)
+    blame_model(model, input, mut bench, 77)
+    for w in 0..model.size() {
+        let up = model.clone()
+        let down = model.clone()
+        up.weights[w] += 0.002
+        down.weights[w] -= 0.002
+        let spare = bench_for(model, true)
+        let measured = (attempt(up, input, .Some(1), [], mut spare) - attempt(down, input, .Some(1), [], mut spare)) / 0.004
+        assert std.f64.abs(bench.slope[w].to_f64() - measured) < 0.002
+    }
+}
+
+test "the fast math agrees with the plain way at every size" {
+    let shapes: Vec<(u64, u64, u64)> = [(1, 1, 1), (5, 3, 2), (9, 16, 40), (18, 5, 33), (31, 7, 300), (40, 9, 270), (300, 4, 3)]
+    for (n, m, count) in shapes {
+        let weights: Vec<f32> = []
+        for i in 0..n * m { weights.push((unit(1, i) - 0.5).to_f32()) }
+        let input: Vec<f32> = []
+        for i in 0..n * count { input.push((unit(2, i) - 0.5).to_f32()) }
+        let error: Vec<f32> = []
+        for i in 0..m * count { error.push((unit(3, i) - 0.5).to_f32()) }
+        let out = zeros(m * count)
+        times(weights, n, input, mut out, count)
+        let slope = zeros(n * m)
+        blame_weights(n, input, error, count, mut slope)
+        let below = zeros(n * count)
+        blame_inputs(weights, n, error, count, mut below)
+        for s in 0..count { for o in 0..m {
+            let sum: f64 = 0.0
+            for i in 0..n { sum += (weights[o * n + i] * input[s * n + i]).to_f64() }
+            assert std.f64.abs(sum - out[s * m + o].to_f64()) < 0.0001
+        } }
+        for o in 0..m { for i in 0..n {
+            let sum: f64 = 0.0
+            for s in 0..count { sum += (error[s * m + o] * input[s * n + i]).to_f64() }
+            assert std.f64.abs(sum - slope[o * n + i].to_f64()) < 0.0001
+        } }
+        for s in 0..count { for i in 0..n {
+            let sum: f64 = 0.0
+            for o in 0..m { sum += (error[s * m + o] * weights[o * n + i]).to_f64() }
+            assert std.f64.abs(sum - below[s * n + i].to_f64()) < 0.0001
+        } }
+    }
+}
+
+/// A 10 x 10 photo of noise with one bright line in it, lying down or standing up, anywhere.
+priv fn line_photo(i: u64) -> (Vec<f32>, u64) {
+    let photo: Vec<f32> = []
+    for k in 0..100 { photo.push(unit(50 + i, k).to_f32() * 0.5) }
+    let standing = i % 2
+    let at = std.rand.splitmix_word(7, i) % 10
+    let from = std.rand.splitmix_word(8, i) % 5
+    for k in from..from + 5 { photo[if standing == 1 { k * 10 + at } else { at * 10 + k }] = 1.0 }
+    (move photo, standing)
+}
+
+test "a model learns to tell lines apart anywhere in a photo, and a saved one loads back" {
+    let lessons = Dataset.new(100)
+    let exam = Dataset.new(100)
+    for i in 0..600 {
+        let (photo, label) = line_photo(i)
+        if i < 400 { lessons.add(photo, label) } else { exam.add(photo, label) }
+    }
+    let model = Model.new(10, 10, 1, 1)
+    model.conv(8, 3)
+    model.relu()
+    model.pool(2)
+    model.conv(8, 3)
+    model.relu()
+    model.average()
+    model.dense(2)
+    let twin = model.clone()
+    let losses = provide { std.tasks.PoolTasks } { model.train(lessons, Course { epochs: 25, rate: 0.01 }) }
+    assert losses[24] < losses[0] / 3.0
+    assert model.accuracy(exam) > 0.95
+    let again = provide { std.tasks.PoolTasks } { twin.train(lessons, Course { epochs: 25, rate: 0.01 }) }
+    assert again == losses
+    let back = Model.load(model.save())?
+    assert back.run(exam.input(3)) == model.run(exam.input(3))
+}
+
+test "a model learns to predict a number" {
+    let inputs: Vec<f32> = []
+    let wanted: Vec<f32> = []
+    for i in 0..500 {
+        let a = (unit(1, i) * 2.0 - 1.0).to_f32()
+        let b = (unit(2, i) * 2.0 - 1.0).to_f32()
+        inputs.push(a)
+        inputs.push(b)
+        wanted.push(a * b + 0.5)
+    }
+    let model = Model.new(1, 1, 2, 1)
+    model.dense(32)
+    model.relu()
+    model.dense(32)
+    model.relu()
+    model.dense(1)
+    let losses = provide { std.tasks.PoolTasks } { model.fit(inputs, wanted, Course { epochs: 60, rate: 0.01 }) }
+    assert losses[59] < 0.002
+    assert std.f32.abs(model.run([0.5, -0.8])[0] - 0.1) < 0.1
+}
+
+/// The loss of a small batch, and the slope if `slope` has room for it.
+priv fn attempt_together(model: Model, mut slope: Vec<f32>) -> f64 needs { std.tasks.Tasks } {
+    let crews: Vec<Crew> = [crew_for(model, 3), crew_for(model, 3)]
+    crews[0].busy = 3
+    crews[1].busy = 2
+    let labels: Vec<u64> = []
+    for s in 0..5 {
+        for k in 0..crews[s / 3].desks[s % 3].input.len() { crews[s / 3].desks[s % 3].input[k] = (unit(30 + s, k) * 2.0 - 1.0).to_f32() }
+        labels.push(s % 3)
+    }
+    let _ = work_together(model, mut crews, 5, Course {}, labels, [], 77, 3)
+    if slope.len() > 0 { for c in 0..2 { add(mut slope, crews[c].slope) } }
+    let loss: f64 = 0.0
+    for c in 0..2 { for d in 0..crews[c].busy { loss += crews[c].desks[d].loss } }
+    loss
+}
+
+test "slopes match hand-nudged weights when a batch evens out its numbers together" {
+    let model = Model.new(5, 4, 2, 6)
+    model.batch_norm()
+    model.conv(4, 3)
+    model.batch_norm()
+    model.conv(4, 3)
+    model.batch_norm()
+    model.skip(2)
+    model.average()
+    model.dense(3)
+    let slope = zeros(model.size())
+    provide { std.tasks.PoolTasks } {
+        attempt_together(model, mut slope)
+        for w in 0..model.size() {
+            let up = model.clone()
+            let down = model.clone()
+            up.weights[w] += 0.003
+            down.weights[w] -= 0.003
+            let none = zeros(0)
+            let measured = (attempt_together(up, mut none) - attempt_together(down, mut none)) / 0.006
+            assert std.f64.abs(slope[w].to_f64() - measured) < 0.005
+        }
+    }
+}
+
+test "batch_norm remembers what is usual and works on a single example" {
+    let lessons = Dataset.new(100)
+    let exam = Dataset.new(100)
+    for i in 0..600 {
+        let (photo, label) = line_photo(i)
+        if i < 400 { lessons.add(photo, label) } else { exam.add(photo, label) }
+    }
+    let model = Model.new(10, 10, 1, 1)
+    model.conv(8, 3)
+    model.batch_norm()
+    model.relu()
+    model.pool(2)
+    model.conv(8, 3)
+    model.batch_norm()
+    model.relu()
+    model.average()
+    model.dense(2)
+    let losses = provide { std.tasks.PoolTasks } { model.train(lessons, Course { epochs: 15, rate: 0.01 }) }
+    assert losses[14] < 0.1
+    assert model.accuracy(exam) > 0.95
+}

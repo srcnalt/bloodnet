@@ -1,0 +1,17 @@
+/// Learns to tell three kinds of iris apart by the size of their petals and sepals.
+///     blood run flowers.main
+namespace flowers
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        // Four measurements per line, each scaled to 0-1, then the kind of flower: 0, 1 or 2.
+        let data = bloodnet.Dataset.from_csv(std.sys.Fs.read_text("data/iris.csv")?, 4)?
+        let (lessons, exam) = data.split(100)
+        let net = bloodnet.Net.new([4, 16, 3], 1)
+        net.train(lessons, epochs: 100)
+        std.sys.Stdio.write_out("accuracy on 50 new flowers: ${net.accuracy(exam)}\n")?
+        0
+    } catch {
+        _ => { std.sys.Stdio.eprintln("run this from the folder that holds data/iris.csv"); 1 }
+    }
+}

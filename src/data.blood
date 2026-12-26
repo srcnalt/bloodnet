@@ -1,0 +1,46 @@
+/// Examples to learn from: rows of numbers, each with the answer it should give.
+namespace bloodnet
+
+/// A CSV line with the wrong number of cells, or a cell that isn't a number. Lines count from 1.
+@derive(Copy, Eq, Show)
+pub struct BadLine { line: u64 }
+
+pub struct Dataset { width: u64, inputs: Vec<f32>, labels: Vec<u64> }
+
+pub fn Dataset.new(width: u64) -> Dataset { Dataset { width, inputs: [], labels: [] } }
+
+pub fn Dataset.add(mut data: Dataset, input: [f32], label: u64) requires input.len() == data.width {
+    for x in input { data.inputs.push(x) }
+    data.labels.push(label)
+}
+
+pub fn Dataset.len(data: Dataset) -> u64 { data.labels.len() }
+
+pub fn Dataset.input(data: Dataset, i: u64) -> [f32] { data.inputs[i * data.width..(i + 1) * data.width] }
+
+/// Reads CSV text: numbers separated by commas, with the label (0, 1, 2, ...) last on each line.
+pub fn Dataset.from_csv(text: str, width: u64) -> Dataset fails { BadLine } {
+    let data = Dataset.new(width)
+    let line: u64 = 0
+    for row in text.lines() {
+        line += 1
+        if row.trim().is_empty() { continue }
+        let cells = row.split(",")
+        if cells.len() != width + 1 { fail BadLine { line } }
+        for i in 0..width {
+            data.inputs.push(try { std.num.parse_f32(cells[i].trim())? } catch { _ => fail BadLine { line } })
+        }
+        data.labels.push(try { std.num.parse_u64(cells[width].trim())? } catch { _ => fail BadLine { line } })
+    }
+    data
+}
+
+/// The first `at` examples, and the rest.
+pub fn Dataset.split(data: Dataset, at: u64) -> (Dataset, Dataset) requires at <= data.labels.len() {
+    let first = Dataset.new(data.width)
+    let rest = Dataset.new(data.width)
+    for i in 0..data.len() {
+        if i < at { first.add(data.input(i), data.labels[i]) } else { rest.add(data.input(i), data.labels[i]) }
+    }
+    (move first, move rest)
+}

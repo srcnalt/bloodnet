@@ -1,0 +1,214 @@
+/// Small neural networks you can train in three lines:
+///
+///     let net = bloodnet.Net.new([64, 128, 10], 1)
+///     net.train(data, epochs: 30)
+///     net.predict(data.input(0))
+namespace bloodnet
+
+@derive(std.Json)
+pub struct Layer { inputs: u64, outputs: u64, weights: Vec<f32>, bias: Vec<f32> }
+
+/// Fully connected layers with ReLU between them. The last layer scores each class.
+@derive(std.Json)
+pub struct Net { layers: Vec<Layer> }
+
+/// How to train. Every field has a default, so name only what you want to change.
+pub struct Training {
+    epochs: u64 = 20,
+    batch: u64 = 32,
+    rate: f32 = 0.05,
+    momentum: f32 = 0.9,
+    seed: u64 = 1,
+}
+
+/// Scratch space for one layer while training. `out` and `error` hold one row per example.
+priv struct Work {
+    slope_w: Vec<f32>,
+    slope_b: Vec<f32>,
+    speed_w: Vec<f32>,
+    speed_b: Vec<f32>,
+    out: Vec<f32>,
+    error: Vec<f32>,
+}
+
+/// `sizes` runs from inputs to classes, such as `[64, 128, 10]`. The same seed gives the same net.
+pub fn Net.new(sizes: [u64], seed: u64) -> Net requires sizes.len() >= 2 {
+    let layers: Vec<Layer> = []
+    let k: u64 = 0
+    for l in 0..sizes.len() - 1 {
+        let inputs = sizes[l]
+        let outputs = sizes[l + 1]
+        let limit = std.f64.sqrt(6.0 / (inputs + outputs).to_f64())
+        let weights = Vec.with_capacity<f32>(inputs * outputs)
+        for _ in 0..inputs * outputs {
+            weights.push(((unit(seed, k) * 2.0 - 1.0) * limit).to_f32())
+            k += 1
+        }
+        layers.push(Layer { inputs, outputs, weights: move weights, bias: Vec.filled<f32>(outputs, 0.0) })
+    }
+    Net { layers: move layers }
+}
+
+/// A number from 0 up to 1, decided by `seed` and `k`.
+priv fn unit(seed: u64, k: u64) -> f64 { (std.rand.splitmix_word(seed, k) >> 11).to_f64() / 9007199254740992.0 }
+
+/// Row `i` of a table whose rows are `n` long.
+@inline
+priv fn row(table: [f32], i: u64, n: u64) -> [f32] { table[i * n..(i + 1) * n] }
+
+/// Runs `count` examples through one layer. Each row of `input` is one example.
+priv fn forward(layer: Layer, input: [f32], mut out: [f32], count: u64, last: bool) {
+    let m = layer.outputs
+    times(layer.weights, layer.inputs, input, mut out, count)
+    for s in 0..count { add_scaled(mut out[s * m..(s + 1) * m], layer.bias, 1.0) }
+    if !last { rectify(mut out[0..count * m]) }
+}
+
+/// Turns scores into probabilities that add up to 1.
+pub fn softmax(mut scores: [f32]) {
+    let top = scores[0]
+    for s in scores { if s > top { top = s } }
+    let total: f32 = 0.0
+    for i in 0..scores.len() {
+        scores[i] = std.f32.exp(scores[i] - top)
+        total += scores[i]
+    }
+    for i in 0..scores.len() { scores[i] /= total }
+}
+
+/// The probability of each class.
+pub fn Net.probabilities(net: Net, input: [f32]) -> Vec<f32> requires input.len() == net.layers[0].inputs {
+    let x = input.to_vec()
+    for l in 0..net.layers.len() {
+        let out = Vec.filled<f32>(net.layers[l].outputs, 0.0)
+        forward(net.layers[l], x, mut out, 1, l + 1 == net.layers.len())
+        x = move out
+    }
+    softmax(mut x)
+    x
+}
+
+/// The most likely class.
+pub fn Net.predict(net: Net, input: [f32]) -> u64 {
+    let p = net.probabilities(input)
+    let best: u64 = 0
+    for i in 0..p.len() { if p[i] > p[best] { best = i } }
+    best
+}
+
+/// The share of `data` the net gets right, from 0 to 1.
+pub fn Net.accuracy(net: Net, data: Dataset) -> f64 {
+    let right: u64 = 0
+    for i in 0..data.len() { if net.predict(data.input(i)) == data.labels[i] { right += 1 } }
+    right.to_f64() / data.len().to_f64()
+}
+
+/// Trains in place and returns the average loss of each epoch. Lower is better.
+pub fn Net.train(mut net: Net, data: Dataset, how: Training) -> Vec<f64>
+    requires data.labels.len() > 0 && how.batch > 0 && data.width == net.layers[0].inputs {
+    let depth = net.layers.len()
+    // Labels count from 0.
+    for label in data.labels { assert label < net.layers[depth - 1].outputs }
+    let work: Vec<Work> = []
+    for layer in net.layers {
+        let w = layer.weights.len()
+        let o = layer.outputs
+        work.push(Work {
+            slope_w: Vec.filled<f32>(w, 0.0), slope_b: Vec.filled<f32>(o, 0.0),
+            speed_w: Vec.filled<f32>(w, 0.0), speed_b: Vec.filled<f32>(o, 0.0),
+            out: Vec.filled<f32>(o * how.batch, 0.0), error: Vec.filled<f32>(o * how.batch, 0.0),
+        })
+    }
+    let order: Vec<u64> = []
+    for i in 0..data.len() { order.push(i) }
+    let losses: Vec<f64> = []
+    let draws: u64 = 0
+    let rows = Vec.filled<f32>(how.batch * data.width, 0.0)
+    let labels = Vec.with_capacity<u64>(how.batch)
+
+    for _ in 0..how.epochs {
+        shuffle(mut order, how.seed + 1, mut draws)
+        let loss: f64 = 0.0
+        let start: u64 = 0
+        while start < order.len() {
+            let end = std.num.min(start + how.batch, order.len())
+            labels.clear()
+            for s in start..end {
+                copy(mut rows[(s - start) * data.width..(s - start + 1) * data.width], data.input(order[s]))
+                labels.push(data.labels[order[s]])
+            }
+            loss += learn(net, mut work, rows, labels)
+            let share = 1.0 / (end - start).to_f32()
+            for l in 0..depth {
+                step(mut net.layers[l].weights, mut work[l].speed_w, mut work[l].slope_w, share, how.rate, how.momentum)
+                step(mut net.layers[l].bias, mut work[l].speed_b, mut work[l].slope_b, share, how.rate, how.momentum)
+            }
+            start = end
+        }
+        losses.push(loss / order.len().to_f64())
+    }
+    losses
+}
+
+/// Puts `order` in a random order decided by `seed`. `draws` counts the random numbers used so far.
+priv fn shuffle(mut order: Vec<u64>, seed: u64, mut draws: u64) {
+    let j = order.len() - 1
+    while j > 0 {
+        let pick = std.rand.splitmix_word(seed, draws) % (j + 1)
+        draws += 1
+        let held = order[j]
+        order[j] = order[pick]
+        order[pick] = held
+        j -= 1
+    }
+}
+
+/// Shows the net one batch: run it forward, then pass the blame back. Returns the summed loss.
+priv fn learn(net: Net, mut work: Vec<Work>, rows: [f32], labels: [u64]) -> f64 {
+    let depth = net.layers.len()
+    let count = labels.len()
+    for l in 0..depth {
+        let out = std.mem.take(mut work[l].out)
+        forward(net.layers[l], if l == 0 { rows } else { work[l - 1].out.view_of() }, mut out, count, l + 1 == depth)
+        work[l].out = move out
+    }
+
+    let last = depth - 1
+    let classes = net.layers[last].outputs
+    let loss: f64 = 0.0
+    for s in 0..count {
+        softmax(mut work[last].out[s * classes..(s + 1) * classes])
+        for o in 0..classes { work[last].error[s * classes + o] = work[last].out[s * classes + o] }
+        let right = s * classes + labels[s]
+        loss -= std.f64.ln(std.num.max(work[last].out[right], 0.000000000001).to_f64())
+        work[last].error[right] -= 1.0
+    }
+
+    let l = depth
+    while l > 0 {
+        l -= 1
+        let error = std.mem.take(mut work[l].error)
+        let slope = std.mem.take(mut work[l].slope_w)
+        let slope_b = std.mem.take(mut work[l].slope_b)
+        let n = net.layers[l].inputs
+        let m = net.layers[l].outputs
+        blame_weights(n, if l == 0 { rows } else { work[l - 1].out.view_of() }, error, count, mut slope)
+        for s in 0..count { add_scaled(mut slope_b, row(error, s, m), 1.0) }
+        if l > 0 {
+            let below = std.mem.take(mut work[l - 1].error)
+            blame_inputs(net.layers[l].weights, n, error, count, mut below)
+            // ReLU passes no blame through a zero.
+            keep_where_positive(mut below[0..count * n], work[l - 1].out[0..count * n])
+            work[l - 1].error = move below
+        }
+        work[l].error = move error
+        work[l].slope_w = move slope
+        work[l].slope_b = move slope_b
+    }
+    loss
+}
+
+/// The whole net as text, to keep in a file.
+pub fn Net.save(net: Net) -> str { std.json.encode(net) }
+
+pub fn Net.load(text: str) -> Net fails { std.json.Bad } { std.json.decode<Net>(text)? }

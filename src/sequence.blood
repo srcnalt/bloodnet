@@ -1,0 +1,282 @@
+/// Layers for sequences, such as text. Stack them in a `Model` to design your own transformer:
+///
+///     let model = bloodnet.Model.new(1, 64, 1, 1)      // 64 tokens at a time
+///     model.embed(kinds, 64)                           // one row of 64 numbers per token
+///     for _ in 0..2 {
+///         model.rms_norm()
+///         model.attention(4)
+///         model.skip(2)
+///         model.rms_norm()
+///         model.swiglu(128)
+///         model.skip(2)
+///     }
+///     model.rms_norm()
+///     model.linear(kinds)                              // scores for the next token
+///     model.train_next(tokens, steps: 1000)
+///
+/// To label whole sequences instead, use `attention(4, causal: false)`, end with `average()` and `dense(labels)`, and call
+/// `train`. These layers only run on the CPU so far.
+namespace bloodnet
+
+/// What `attention` lets a place look at.
+pub struct Sight { causal: bool = true }
+
+priv fn for_sequences(p: Part) -> bool { p.kind == .Embed || p.kind == .Attention || p.kind == .Rms || p.kind == .Linear || p.kind == .Swiglu }
+
+/// Weights for `outputs` neurons that each look at `inputs` numbers, without a bias.
+priv fn grow_plain(mut model: Model, inputs: u64, outputs: u64) {
+    let k = model.weights.len()
+    let seed = model.seed
+    scatter(mut model.weights, mut k, seed, inputs * outputs, std.f64.sqrt(3.0 / inputs.to_f64()))
+}
+
+/// Turns each token, a whole number from 0 to `kinds` - 1, into a learned row of `width` numbers. Must be the first layer.
+pub fn Model.embed(mut model: Model, kinds: u64, width: u64) requires kinds > 0 && width > 0 && model.parts.len() == 0 && model.high == 1 && model.deep == 1 {
+    let p = next_part(model, .Embed)
+    p.size_wide = kinds
+    p.out_deep = width
+    model.parts.push(p)
+    let k: u64 = 0
+    let seed = model.seed
+    scatter(mut model.weights, mut k, seed, kinds * width, std.f64.sqrt(3.0 / width.to_f64()))
+}
+
+/// Lets each place in the sequence look at the others and take what it needs, with `heads` looks side by side. Places
+/// are marked with RoPE. With `causal`, a place only sees itself and what came before it. The channels must divide by
+/// `heads`, and by 2 again.
+pub fn Model.attention(mut model: Model, heads: u64, how: Sight = Sight {}) requires heads > 0 {
+    let p = next_part(model, .Attention)
+    assert p.high == 1 && p.deep % (heads * 2) == 0
+    p.size_wide = heads
+    p.step_wide = if how.causal { 1 } else { 0 }
+    model.parts.push(p)
+    grow_plain(mut model, p.deep, p.deep * 4)
+}
+
+/// RMSNorm: brings each place to the same loudness, then a learned gain for each channel.
+pub fn Model.rms_norm(mut model: Model) {
+    let p = next_part(model, .Rms)
+    model.parts.push(p)
+    for _ in 0..p.deep { model.weights.push(1.0) }
+}
+
+/// The same `dense` layer at every place, without a bias.
+pub fn Model.linear(mut model: Model, outputs: u64) requires outputs > 0 {
+    let p = next_part(model, .Linear)
+    p.out_deep = outputs
+    model.parts.push(p)
+    grow_plain(mut model, p.deep, outputs)
+}
+
+/// SwiGLU: widens each place to `hidden` numbers, lets one half decide how much of the other gets through, and narrows
+/// it again.
+pub fn Model.swiglu(mut model: Model, hidden: u64) requires hidden > 0 {
+    let p = next_part(model, .Swiglu)
+    p.size_wide = hidden
+    model.parts.push(p)
+    grow_plain(mut model, p.deep, hidden * 2)
+    grow_plain(mut model, hidden, p.deep)
+}
+
+priv fn run_sequence(p: Part, w: [f32], x: [f32], mut out: [f32]) {
+    let d = p.deep
+    let count = p.high * p.wide
+    match p.kind {
+        .Embed => for s in 0..count {
+            assert x[s] >= 0.0 && x[s].to_u64() < p.size_wide
+            copy(mut out[s * p.out_deep..(s + 1) * p.out_deep], row(w[p.at..p.at + p.size_wide * p.out_deep], x[s].to_u64(), p.out_deep))
+        }
+        .Rms => {
+            let shrink = zeros(count)
+            norm(w[p.at..p.at + d], x, mut out, mut shrink, count)
+        }
+        .Linear => times(w[p.at..p.at + d * p.out_deep], d, x, mut out, count)
+        .Swiglu => {
+            let h = p.size_wide
+            let up = zeros(count * h)
+            let gate = zeros(count * h)
+            times(w[p.at..p.at + d * h], d, x, mut up, count)
+            times(w[p.at + d * h..p.at + d * h * 2], d, x, mut gate, count)
+            let open = gate.clone()
+            sigmoid(mut open)
+            for i in 0..count * h { up[i] *= gate[i] * open[i] }
+            times(w[p.at + d * h * 2..p.at + d * h * 3], h, up, mut out, count)
+        }
+        _ => {}
+    }
+}
+
+/// Adds to `slope` what each weight caused, and fills `below` with the error of the numbers that came in.
+priv fn blame_sequence(p: Part, w: [f32], x: [f32], error: [f32], mut slope: [f32], mut below: [f32], deeper: bool) {
+    let d = p.deep
+    let count = p.high * p.wide
+    match p.kind {
+        .Embed => for s in 0..count {
+            let at = p.at + x[s].to_u64() * p.out_deep
+            add(mut slope[at..at + p.out_deep], error[s * p.out_deep..(s + 1) * p.out_deep])
+        }
+        .Rms => {
+            let shrink = zeros(count)
+            let unused = zeros(count * d)
+            norm(w[p.at..p.at + d], x, mut unused, mut shrink, count)
+            clear(mut unused)
+            norm_back(w[p.at..p.at + d], x, shrink, error, mut slope[p.at..p.at + d], mut unused, count)
+            if deeper { copy(mut below, unused) }
+        }
+        .Linear => {
+            blame_weights(d, x, error, count, mut slope[p.at..p.at + d * p.out_deep])
+            if deeper { blame_inputs(w[p.at..p.at + d * p.out_deep], d, error, count, mut below) }
+        }
+        .Swiglu => {
+            let h = p.size_wide
+            let gate_at = p.at + d * h
+            let down_at = gate_at + d * h
+            let up = zeros(count * h)
+            let gate = zeros(count * h)
+            times(w[p.at..gate_at], d, x, mut up, count)
+            times(w[gate_at..down_at], d, x, mut gate, count)
+            let open = gate.clone()
+            sigmoid(mut open)
+            let joined = zeros(count * h)
+            for i in 0..count * h { joined[i] = up[i] * gate[i] * open[i] }
+            blame_weights(h, joined, error, count, mut slope[down_at..down_at + d * h])
+            blame_inputs(w[down_at..down_at + d * h], h, error, count, mut joined)
+            for i in 0..count * h {
+                let o = open[i]
+                let through = gate[i] * o
+                gate[i] = joined[i] * up[i] * (o + through * (1.0 - o))
+                joined[i] *= through
+            }
+            blame_weights(d, x, joined, count, mut slope[p.at..gate_at])
+            blame_weights(d, x, gate, count, mut slope[gate_at..down_at])
+            if deeper {
+                let part = zeros(count * d)
+                blame_inputs(w[p.at..gate_at], d, joined, count, mut below)
+                blame_inputs(w[gate_at..down_at], d, gate, count, mut part)
+                add(mut below, part)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn run_attention(p: Part, w: [f32], x: [f32], mut out: [f32], by: Compass) -> Vec<Head> {
+    let d = p.deep
+    let count = p.wide
+    let each = d / p.size_wide
+    let q = zeros(count * d)
+    let k = zeros(count * d)
+    let v = zeros(count * d)
+    times(w[p.at..p.at + d * d], d, x, mut q, count)
+    times(w[p.at + d * d..p.at + d * d * 2], d, x, mut k, count)
+    times(w[p.at + d * d * 2..p.at + d * d * 3], d, x, mut v, count)
+    let minds: Vec<Head> = []
+    let mixed = zeros(count * d)
+    for n in 0..p.size_wide {
+        let (mind, said) = attend(take_head(q, d, each, n), take_head(k, d, each, n), take_head(v, d, each, n), by, each, count, p.step_wide == 1)
+        give_head(said, mut mixed, d, each, n)
+        minds.push(move mind)
+    }
+    times(w[p.at + d * d * 3..p.at + d * d * 4], d, mixed, mut out, count)
+    minds
+}
+
+priv fn blame_attention(p: Part, w: [f32], x: [f32], error: [f32], minds: [Head], by: Compass, mut slope: [f32], mut below: [f32], deeper: bool) {
+    let d = p.deep
+    let count = p.wide
+    let each = d / p.size_wide
+    let last = p.at + d * d * 3
+    // What the heads said together, to blame the weights that mix it.
+    let mixed = zeros(count * d)
+    let said = zeros(count * each)
+    for n in 0..p.size_wide {
+        blame_inputs(minds[n].v, each, minds[n].look, count, mut said)
+        give_head(said, mut mixed, d, each, n)
+    }
+    blame_weights(d, mixed, error, count, mut slope[last..last + d * d])
+    blame_inputs(w[last..last + d * d], d, error, count, mut mixed)
+    let parts: Vec<Vec<f32>> = [zeros(count * d), zeros(count * d), zeros(count * d)]
+    for n in 0..p.size_wide {
+        let (q, k, v) = attend_back(minds[n], take_head(mixed, d, each, n), by, each, count)
+        give_head(q, mut parts[0], d, each, n)
+        give_head(k, mut parts[1], d, each, n)
+        give_head(v, mut parts[2], d, each, n)
+    }
+    let part = zeros(count * d)
+    for i in 0..3u64 {
+        let at = p.at + d * d * i
+        blame_weights(d, x, parts[i], count, mut slope[at..at + d * d])
+        if deeper {
+            blame_inputs(w[at..at + d * d], d, parts[i], count, mut part)
+            add(mut below, part)
+        }
+    }
+}
+
+/// Trains to predict the next token at every place, on random stretches of `tokens`. The model must take one token per
+/// place and give one score per kind of token at each. Uses all CPU cores and returns the loss of each step.
+pub fn Model.train_next(mut model: Model, tokens: [u64], how: Study) -> Vec<f64> needs { std.tasks.Tasks }
+    requires model.high == 1 && model.deep == 1 && model.parts.len() > 0 && tokens.len() > model.wide && how.batch > 0 {
+    let long = model.wide
+    let kinds = model.outputs() / long
+    assert model.parts[model.parts.len() - 1].out_wide == long
+    for t in tokens { assert t < kinds }
+    // Batch norm needs the whole batch at once.
+    for p in model.parts { assert p.kind != .Batch }
+    let benches: Vec<Bench> = []
+    for _ in 0..how.batch { benches.push(bench_for(model, true)) }
+    let mean = zeros(model.weights.len())
+    let spread_of = zeros(model.weights.len())
+    let losses: Vec<f64> = []
+    let warm = std.num.max(how.steps / 20, 1)
+    for step in 0..how.steps {
+        std.tasks.par_for_chunks_mut(mut benches, 1, { b, mut chunk =>
+            let at = std.rand.splitmix_word(how.seed + 2, step * how.batch + b) % (tokens.len() - long)
+            let input = std.mem.take(mut chunk[0].input)
+            for s in 0..long { input[s] = tokens[at + s].to_f32() }
+            let luck = how.seed * 1000003 + (step * how.batch + b + 1) * CHANCES
+            run_model(model, input, mut chunk[0], luck)
+            judge_next(mut chunk[0], tokens[at + 1..at + long + 1], kinds)
+            blame_model(model, input, mut chunk[0], luck)
+            chunk[0].input = move input
+        })
+        let slope = std.mem.take(mut benches[0].slope)
+        let loss = benches[0].loss
+        for b in 1..how.batch {
+            loss += benches[b].loss
+            add(mut slope, benches[b].slope)
+            clear(mut benches[b].slope)
+        }
+        losses.push(loss / how.batch.to_f64())
+        // One wild step may not throw the model off course.
+        let share = 1.0 / std.num.max(how.batch.to_f32(), std.f32.sqrt(dot(slope, slope)))
+        adamw(mut model.weights, mut mean, mut spread_of, mut slope, share, how.rate * pace_at(step, how.steps, warm), how.decay, step + 1)
+        benches[0].slope = move slope
+    }
+    losses
+}
+
+/// The error at every place when `next` is what really followed.
+priv fn judge_next(mut bench: Bench, next: [u64], kinds: u64) {
+    let last = bench.outs.len() - 1
+    let share = 1.0 / next.len().to_f32()
+    bench.loss = 0.0
+    for s in 0..next.len() {
+        soften(mut bench.outs[last][s * kinds..(s + 1) * kinds])
+        bench.loss -= std.f64.ln(std.num.max(bench.outs[last][s * kinds + next[s]], 0.000000000001).to_f64()) / next.len().to_f64()
+        for i in s * kinds..(s + 1) * kinds { bench.errors[last][i] = bench.outs[last][i] * share }
+        bench.errors[last][s * kinds + next[s]] -= share
+    }
+}
+
+/// A score for every token that could follow `tokens`, for a model trained with `train_next`. Looks at the last ones that
+/// fit. `attention` has to be causal.
+pub fn Model.next(model: Model, tokens: [u64]) -> Vec<f32> requires tokens.len() > 0 && model.high == 1 && model.deep == 1 {
+    let from = if tokens.len() > model.wide { tokens.len() - model.wide } else { 0 }
+    let input = zeros(model.wide)
+    for i in from..tokens.len() { input[i - from] = tokens[i].to_f32() }
+    let scores = model.run(input)
+    let kinds = scores.len() / model.wide
+    let at = (tokens.len() - from - 1) * kinds
+    scores[at..at + kinds].to_vec()
+}
